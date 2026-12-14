@@ -68,7 +68,7 @@
     <sys:String x:Key="LOCHowLongToBeatIntegrationProgressBarShowTimeUser">ユーザーの HowLongToBeat 時間を表示</sys:String>
 
     <sys:String x:Key="LOCHltbUsedStartDateFromGameActivity">開始日に GameActivity プラグインの最初のゲームセッションを使用</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatAutoSetCurrentPlayTime">ゲームセッション後に HowLongToBeat の現在のプレイ時間を自動更新</sys:String>
     <sys:String x:Key="LOCHowLongToBeatWithoutConfirmation">確認メッセージなし</sys:String>
     <sys:String x:Key="LOCHowLongToBeatEnableSuccessNotification">成功通知を有効にする</sys:String>
@@ -109,7 +109,7 @@
     <sys:String x:Key="LOCHowLongToBeatHltbStatusColumnHeader">HowLongToBeat ステータス（対象）</sys:String>
     <sys:String x:Key="LOCHowLongToBeatPlayniteDataColumnHeader">送信される Playnite データ</sys:String>
     <sys:String x:Key="LOCHowLongToBeatAutoSetGameStatusToHltbNotification">{0} の HowLongToBeat 同期：ステータスを送信、プレイ時間 {1}、完了日 {2}。</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatAutoData">ゲームデータのダウンロード</sys:String>
     <sys:String x:Key="LOCHltbDefaultDataProvider">既定のデータプロバイダー</sys:String>
     <sys:String x:Key="LOCHltbDataProviderHowLongToBeat">HowLongToBeat</sys:String>
@@ -120,9 +120,9 @@
     <sys:String x:Key="LOCHowLongToBeatUseMatchValue">一致率を使用</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatTimeOnlyHour">時間のみの形式</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatIntegrationProgressBar">進行状況インジケーターを表示</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatCurrentPlayTimeSetted">{0} の現在のプレイ時間を設定しました。</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatInfoSetPlaytime" xml:space="preserve">HowLongToBeat に複数の時間が定義されている場合、プラグインはステータスが &quot;Playing&quot; の最新のものを使用します。
@@ -180,7 +180,7 @@
 
     <sys:String x:Key="LOCHowLongToBeatCompletationStore">ストアフロント別の完了済みゲーム</sys:String>
     <sys:String x:Key="LOCHowLongToBeatCompletationProgress">期間別の完了済みゲーム</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatUserData">ユーザーデータ</sys:String>
     <sys:String x:Key="LocHowLongToBeatPlayniteData">Playnite データ</sys:String>
     <sys:String x:Key="LOCHowLongToBeatCompleted">完了済み</sys:String>
@@ -227,7 +227,7 @@
     <sys:String x:Key="LOCHowLongToBeatTimeVs">対戦マルチプレイヤー時間</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatStorefront">ストアフロント</sys:String>
-    
+
     <sys:String x:Key="LOCHltbAvgTimeByGame">ゲーム別の平均時間</sys:String>
     <sys:String x:Key="LOCHltbAvgGameByMonth">月別の平均ゲーム数</sys:String>
     <sys:String x:Key="LOCHltbCountGameBeatenBeforeTime">予定時間より前にクリアしたゲーム数</sys:String>
@@ -275,6 +275,7 @@
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitHttpStatus">HowLongToBeat が HTTP エラー {0} を返しました。</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitNoResponse">HowLongToBeat から応答がありませんでした。接続を確認して、もう一度お試しください。</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitSessionCookies">HowLongToBeat のセッションクッキーがありません。プラグイン設定を開いて、再度ログインしてください。</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatErrorClientChallenge">HowLongToBeat blocked the request with a browser verification (Client Challenge). Try again in a moment, or open the plugin settings and log in again.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatRefreshSessionCookies">HowLongToBeat セッションを更新中…</sys:String>
 
 
@@ -284,10 +285,10 @@
     <sys:String x:Key="LOCHltbQuickSearchDescription">HowLongToBeat データでゲームを検索</sys:String>
     <sys:String x:Key="LOCHltbQuickSearchByTTB">クリア時間で検索</sys:String>
 
-    <sys:String x:Key="LOCHltbQuickSearchInfo" xml:space="preserve">このプラグインは QuickSearch プラグインの機能を使用します。
-使用するには、&quot;howlongtobeat&quot; または &quot;hltb&quot; コマンドを有効にする必要があります。
+    <sys:String x:Key="LOCHltbQuickSearchInfo" xml:space="preserve">The plugin uses the functionality of the QuickSearch plugin.
+To use it, you must validate the &quot;howlongtobeat&quot; or &quot;hltb&quot; command.
 
-コマンド一覧：</sys:String>
+Here is the list of commands:</sys:String>
 
     <sys:String x:Key="LOCHltbQuickSearchCmd1" xml:space="preserve">指定したクリア時間のゲーム一覧を検索します。</sys:String>
 
