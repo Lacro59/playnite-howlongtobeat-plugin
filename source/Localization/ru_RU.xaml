@@ -68,7 +68,7 @@
     <sys:String x:Key="LOCHowLongToBeatIntegrationProgressBarShowTimeUser">Показать пользовательское HowLongToBeat время</sys:String>
 
     <sys:String x:Key="LOCHltbUsedStartDateFromGameActivity">Используется первая игровая сессия из плагина GameActivity для начальной даты</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatAutoSetCurrentPlayTime">Автоматически обновлять текущее время игры на HowLongToBeat после игрового сеанса</sys:String>
     <sys:String x:Key="LOCHowLongToBeatWithoutConfirmation">Без сообщения подтверждения</sys:String>
     <sys:String x:Key="LOCHowLongToBeatEnableSuccessNotification">Включить уведомление об успехе</sys:String>
@@ -109,7 +109,7 @@
     <sys:String x:Key="LOCHowLongToBeatHltbStatusColumnHeader">HowLongToBeat статус (цель)</sys:String>
     <sys:String x:Key="LOCHowLongToBeatPlayniteDataColumnHeader">Данные Playnite отправлены</sys:String>
     <sys:String x:Key="LOCHowLongToBeatAutoSetGameStatusToHltbNotification">HowLongToBeat синхронизация для {0}: статус отправлен, время в игре {1}, дата завершения игры {2}.</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatAutoData">Загрузка данных игры</sys:String>
     <sys:String x:Key="LOCHltbDefaultDataProvider">Поставщик данных по умолчанию</sys:String>
     <sys:String x:Key="LOCHltbDataProviderHowLongToBeat">HowLongToBeat</sys:String>
@@ -120,9 +120,9 @@
     <sys:String x:Key="LOCHowLongToBeatUseMatchValue">Использовать процент совпадений</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatTimeOnlyHour">Формат времени только в часах</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatIntegrationProgressBar">Отображать индикатор прогресса</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatCurrentPlayTimeSetted">Текущее время игры для {0} установлено.</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatInfoSetPlaytime" xml:space="preserve">Если на HowLongToBeat есть несколько записей времени, плагин возьмет самый последний со статусом «Играю».
@@ -180,7 +180,7 @@
 
     <sys:String x:Key="LOCHowLongToBeatCompletationStore">Игры, завершенные по витрине магазина</sys:String>
     <sys:String x:Key="LOCHowLongToBeatCompletationProgress">Игры завершённые по времени</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatUserData">Данные пользователя</sys:String>
     <sys:String x:Key="LocHowLongToBeatPlayniteData">Данные Playnite</sys:String>
     <sys:String x:Key="LOCHowLongToBeatCompleted">Пройдено</sys:String>
@@ -227,7 +227,7 @@
     <sys:String x:Key="LOCHowLongToBeatTimeVs">Vs Multi-Player время</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatStorefront">Витрина магазина</sys:String>
-    
+
     <sys:String x:Key="LOCHltbAvgTimeByGame">Среднее время за игру</sys:String>
     <sys:String x:Key="LOCHltbAvgGameByMonth">Средняя игра по месяцам</sys:String>
     <sys:String x:Key="LOCHltbCountGameBeatenBeforeTime">Количество игр, пройденных досрочно</sys:String>
@@ -275,6 +275,7 @@
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitHttpStatus">HowLongToBeat вернул ошибку HTTP {0}.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitNoResponse">Не было получено ответа от HowLongToBeat. Проверьте подключение и повторите попытку.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitSessionCookies">Отсутствуют куки сеанса HowLongToBeat. Откройте настройки плагина и авторизуйтесь снова.</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatErrorClientChallenge">HowLongToBeat blocked the request with a browser verification (Client Challenge). Try again in a moment, or open the plugin settings and log in again.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatRefreshSessionCookies">Обновление HowLongToBeat сессии…</sys:String>
 
 
@@ -284,10 +285,10 @@
     <sys:String x:Key="LOCHltbQuickSearchDescription">Поиск игр на данных HowLongToBeat</sys:String>
     <sys:String x:Key="LOCHltbQuickSearchByTTB">Найти по времени до прохождения</sys:String>
 
-    <sys:String x:Key="LOCHltbQuickSearchInfo" xml:space="preserve">Плагин использует функциональность плагина QuickSearch.
-Чтобы использовать его, вы должны проверить команду &quot;howlongtobeat&quot; или &quot;hltb&quot;.    
-        
-Вот список команд:</sys:String>
+    <sys:String x:Key="LOCHltbQuickSearchInfo" xml:space="preserve">The plugin uses the functionality of the QuickSearch plugin.
+To use it, you must validate the &quot;howlongtobeat&quot; or &quot;hltb&quot; command.
+
+Here is the list of commands:</sys:String>
 
     <sys:String x:Key="LOCHltbQuickSearchCmd1" xml:space="preserve">Эта команда ищет список игр с определенным временем прохождения.</sys:String>
 
