@@ -68,7 +68,7 @@
     <sys:String x:Key="LOCHowLongToBeatIntegrationProgressBarShowTimeUser">Afficher le temps HowLongToBeat de l'utilisateur</sys:String>
 
     <sys:String x:Key="LOCHltbUsedStartDateFromGameActivity">Utiliser la première session d'activité du plugin GameActivity pour la date de début</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatAutoSetCurrentPlayTime">Mise à jour auto du temps de jeu sur HowLongToBeat après une session de jeu</sys:String>
     <sys:String x:Key="LOCHowLongToBeatWithoutConfirmation">Sans message de confirmation</sys:String>
     <sys:String x:Key="LOCHowLongToBeatEnableSuccessNotification">Activer la notification de succès</sys:String>
@@ -109,7 +109,7 @@
     <sys:String x:Key="LOCHowLongToBeatHltbStatusColumnHeader">Statut HowLongToBeat (cible)</sys:String>
     <sys:String x:Key="LOCHowLongToBeatPlayniteDataColumnHeader">Données Playnite envoyées</sys:String>
     <sys:String x:Key="LOCHowLongToBeatAutoSetGameStatusToHltbNotification">Synchronisation HowLongToBeat pour {0} : statut envoyé, temps de jeu {1}, date de complétion {2}.</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatAutoData">Téléchargement des données de jeu</sys:String>
     <sys:String x:Key="LOCHltbDefaultDataProvider">Fournisseur de données par défaut</sys:String>
     <sys:String x:Key="LOCHltbDataProviderHowLongToBeat">HowLongToBeat</sys:String>
@@ -120,9 +120,9 @@
     <sys:String x:Key="LOCHowLongToBeatUseMatchValue">Utiliser un pourcentage de correspondance</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatTimeOnlyHour">Format avec seulement l'heure</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatIntegrationProgressBar">Afficher l'indicateur de progression</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatCurrentPlayTimeSetted">Temps de jeu mis à jour pour {0}.</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatInfoSetPlaytime" xml:space="preserve">S'il y a plusieurs temps définis sur HowLongToBeat, le plugin prendra le plus récent avec le statut &quot;Playing&quot;.
@@ -180,7 +180,7 @@ Si aucun n'a ce statut, il prend le plus récent.</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatCompletationStore">Jeux terminés par bibliothèque</sys:String>
     <sys:String x:Key="LOCHowLongToBeatCompletationProgress">Jeux complétés au fil du temps</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatUserData">Données utilisateur</sys:String>
     <sys:String x:Key="LocHowLongToBeatPlayniteData">Données de Playnite</sys:String>
     <sys:String x:Key="LOCHowLongToBeatCompleted">Terminé</sys:String>
@@ -227,7 +227,7 @@ Ce n'est pas la même chose que la liste Replays de votre profil.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatTimeVs">Temps Vs Multi-joueur</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatStorefront">Bibliothèque</sys:String>
-    
+
     <sys:String x:Key="LOCHltbAvgTimeByGame">Temps moyen par jeu</sys:String>
     <sys:String x:Key="LOCHltbAvgGameByMonth">Jeu moyen par mois</sys:String>
     <sys:String x:Key="LOCHltbCountGameBeatenBeforeTime">Nombre de jeux battus avant le temps</sys:String>
@@ -275,6 +275,7 @@ Plateforme par défaut utilisée (PC)</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitHttpStatus">HowLongToBeat a renvoyé l'erreur HTTP {0}.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitNoResponse">Aucune réponse de HowLongToBeat. Vérifiez votre connexion et réessayez.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitSessionCookies">Les cookies de session HowLongToBeat sont absents. Ouvrez les paramètres du plugin et reconnectez-vous.</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatErrorClientChallenge">HowLongToBeat blocked the request with a browser verification (Client Challenge). Try again in a moment, or open the plugin settings and log in again.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatRefreshSessionCookies">Actualisation de la session HowLongToBeat…</sys:String>
 
 
@@ -284,10 +285,10 @@ Plateforme par défaut utilisée (PC)</sys:String>
     <sys:String x:Key="LOCHltbQuickSearchDescription">Rechercher des jeux dans les données HowLongToBeat</sys:String>
     <sys:String x:Key="LOCHltbQuickSearchByTTB">Trouver par temps à battre</sys:String>
 
-    <sys:String x:Key="LOCHltbQuickSearchInfo" xml:space="preserve">Le plugin utilise les fonctionnalités du plugin QuickSearch.
-Pour l'utiliser, vous devez valider la commande &quot;howlongtobeat&quot; ou &quot;hltb&quot;.    
-        
-Voici la liste des commandes :</sys:String>
+    <sys:String x:Key="LOCHltbQuickSearchInfo" xml:space="preserve">The plugin uses the functionality of the QuickSearch plugin.
+To use it, you must validate the &quot;howlongtobeat&quot; or &quot;hltb&quot; command.
+
+Here is the list of commands:</sys:String>
 
     <sys:String x:Key="LOCHltbQuickSearchCmd1" xml:space="preserve">Cette commande recherche une liste de jeux avec un temps spécifique pour le déblocage complet.</sys:String>
 
