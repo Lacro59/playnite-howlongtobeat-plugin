@@ -68,7 +68,7 @@
     <sys:String x:Key="LOCHowLongToBeatIntegrationProgressBarShowTimeUser">Εμφάνιση χρόνου χρήστη HowLongTobeat</sys:String>
 
     <sys:String x:Key="LOCHltbUsedStartDateFromGameActivity">Χρήση της πρώτης συνεδρίας από το πρόσθετο του Game Activity</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatAutoSetCurrentPlayTime">Αυτόματη ενημέρωση του τρέχοντος χρόνου αναπαραγωγής στο HowLongToBeat μετά τη συνεδρία του παιχνιδιού</sys:String>
     <sys:String x:Key="LOCHowLongToBeatWithoutConfirmation">Χωρίς μήνυμα επιβεβαίωσης</sys:String>
     <sys:String x:Key="LOCHowLongToBeatEnableSuccessNotification">Ενεργοποίηση ειδοποίησης επιτυχίας</sys:String>
@@ -109,7 +109,7 @@
     <sys:String x:Key="LOCHowLongToBeatHltbStatusColumnHeader">Κατάσταση HowLongToBeat (στόχος)</sys:String>
     <sys:String x:Key="LOCHowLongToBeatPlayniteDataColumnHeader">Απεσταλμένα δεδομένα Playnite</sys:String>
     <sys:String x:Key="LOCHowLongToBeatAutoSetGameStatusToHltbNotification">Συγχρονισμός HowLongToBeat για {0}: η κατάσταση στάλθηκε, η ώρα αναπαραγωγής {1}, η ημερομηνία ολοκλήρωσης {2}.</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatAutoData">Λήψη δεδομένων παιχνιδιού</sys:String>
     <sys:String x:Key="LOCHltbDefaultDataProvider">Default data provider</sys:String>
     <sys:String x:Key="LOCHltbDataProviderHowLongToBeat">HowLongToBeat</sys:String>
@@ -120,9 +120,9 @@
     <sys:String x:Key="LOCHowLongToBeatUseMatchValue">Χρήση ενός ποσοστού αντιστοίχισης</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatTimeOnlyHour">Μορφή ώρας μόνο με ώρα</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatIntegrationProgressBar">Εμφάνιση ένδειξης προόδου</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatCurrentPlayTimeSetted">Η τρέχουσα ώρα αναπαραγωγής για {0} έχει οριστεί.</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatInfoSetPlaytime" xml:space="preserve">Αν υπάρχουν αρκετοί χρόνοι που ορίζονται στο HowLongToBeat, το πρόσθετο θα πάρει τον πιο πρόσφατο με την κατάσταση παιξίματος στο &quot;Παίζεται τώρα&quot;.
@@ -180,7 +180,7 @@
 
     <sys:String x:Key="LOCHowLongToBeatCompletationStore">Παιχνίδια που ολοκληρώθηκαν με βάση το ψηφιακό κατάστημα</sys:String>
     <sys:String x:Key="LOCHowLongToBeatCompletationProgress">Παιχνίδια που ολοκληρώθηκαν με την πάροδο του χρόνου</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatUserData">Δεδομένα χρήστη</sys:String>
     <sys:String x:Key="LocHowLongToBeatPlayniteData">Δεδομένα Playnite</sys:String>
     <sys:String x:Key="LOCHowLongToBeatCompleted">Ολοκληρώθηκε</sys:String>
@@ -227,7 +227,7 @@ This is not the same as the Replays list on your profile.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatTimeVs">Χρόνος Multi-Player</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatStorefront">Ψηφιακό κατάστημα</sys:String>
-    
+
     <sys:String x:Key="LOCHltbAvgTimeByGame">Μέσος χρόνος ανά παιχνίδι</sys:String>
     <sys:String x:Key="LOCHltbAvgGameByMonth">Μέσος όρος παιχνιδιού ανά μήνα</sys:String>
     <sys:String x:Key="LOCHltbCountGameBeatenBeforeTime">Αριθμός παιχνιδιών που τερματίστηκαν πριν από το χρόνο</sys:String>
@@ -275,6 +275,7 @@ This is not the same as the Replays list on your profile.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitHttpStatus">Το HowLongToBeat επέστρεψε σφάλμα HTTP {0}.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitNoResponse">Δεν λήφθηκε απάντηση από το HowLongToBeat. Ελέγξτε τη σύνδεσή σας και δοκιμάστε ξανά.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitSessionCookies">Λείπουν τα cookies περιόδου σύνδεσης του HowLongToBeat. Ανοίξτε τις ρυθμίσεις του πρόσθετου (plugin) και συνδεθείτε ξανά.</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatErrorClientChallenge">HowLongToBeat blocked the request with a browser verification (Client Challenge). Try again in a moment, or open the plugin settings and log in again.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatRefreshSessionCookies">Ανανέωση περιόδου σύνδεσης HowLongToBeat…</sys:String>
 
 
@@ -284,9 +285,10 @@ This is not the same as the Replays list on your profile.</sys:String>
     <sys:String x:Key="LOCHltbQuickSearchDescription">Αναζήτηση παιχνιδιών στα δεδομένα HowLongToBeat</sys:String>
     <sys:String x:Key="LOCHltbQuickSearchByTTB">Εύρεση με βάση τον χρόνο ολοκλήρωσης</sys:String>
 
-    <sys:String x:Key="LOCHltbQuickSearchInfo" xml:space="preserve">Το πρόσθετο χρησιμοποιεί τις λειτουργίες του πρόσθετου QuickSearch. Για να τις χρησιμοποιήσετε πρέπει να επικυρώσετε τις εντολές &quot;howlongtobeat&quot; ή &quot;hltb&quot;
+    <sys:String x:Key="LOCHltbQuickSearchInfo" xml:space="preserve">The plugin uses the functionality of the QuickSearch plugin.
+To use it, you must validate the &quot;howlongtobeat&quot; or &quot;hltb&quot; command.
 
-Ορίστε η λίστα με τις εντολές:</sys:String>
+Here is the list of commands:</sys:String>
 
     <sys:String x:Key="LOCHltbQuickSearchCmd1" xml:space="preserve">Αυτή η εντολή ψάχνει για μια λίστα παιχνιδιών με συγκεκριμένο χρόνο ολοκλήρωσης.</sys:String>
 
