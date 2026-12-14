@@ -478,6 +478,8 @@ namespace HowLongToBeat.Services
         private string CachedAuthEndpoint = null;
         private DateTime CachedAuthTokenExpiry = DateTime.MinValue;
         private readonly object AuthTokenSync = new object();
+        private DateTime _lastClientChallengeNotifyUtc = DateTime.MinValue;
+        private static readonly TimeSpan ClientChallengeNotifyCooldown = TimeSpan.FromMinutes(5);
 
         private CancellationTokenSource monitorCts;
         private Task monitorTask;
@@ -1144,6 +1146,45 @@ namespace HowLongToBeat.Services
                                 }
                             }
 
+                            if (!response.IsNullOrEmpty() && LooksLikeClientChallenge(response))
+                            {
+                                try { Logger.Warn(string.Format("HLTB GetGamePageData id={0} - Client Challenge HTML (attempt={1}); trying WebView fallback", id, attempts)); } catch { }
+                                try
+                                {
+                                    string gameUrl = string.Format(UrlGame, id);
+                                    List<HttpCookie> cookies = CookiesTools.GetStoredCookies();
+                                    using (CancellationTokenSource wvCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                                    {
+                                        wvCts.CancelAfter(TimeSpan.FromSeconds(60));
+                                        Tuple<string, List<HttpCookie>> wv = await Web.DownloadSourceDataWebView(
+                                            gameUrl,
+                                            cookies,
+                                            true,
+                                            CookiesDomains,
+                                            false,
+                                            true,
+                                            null,
+                                            wvCts.Token).ConfigureAwait(false);
+                                        if (wv?.Item2 != null && wv.Item2.Count > 0)
+                                        {
+                                            CookiesTools.SetStoredCookies(wv.Item2);
+                                        }
+
+                                        response = wv?.Item1 ?? string.Empty;
+                                        Common.LogDebug(string.Format("HLTB GetGamePageData id={0} - WebView responseLen={1}", id, response.Length));
+                                    }
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    throw;
+                                }
+                                catch (Exception wvEx)
+                                {
+                                    Common.LogError(wvEx, false, false, PluginDatabase.PluginName);
+                                    response = string.Empty;
+                                }
+                            }
+
                             if (!response.IsNullOrEmpty())
                             {
                                 string maybeJson = UtilityTools.GetJsonInString(response, @"<script[ ]?id=""__NEXT_DATA__""[ ]?type=""application/json"">");
@@ -1164,7 +1205,16 @@ namespace HowLongToBeat.Services
                                 }
                                 else
                                 {
-                                    Common.LogDebug(string.Format("HLTB GetGamePageData id={0} - extracted JSON empty or incomplete (attempt={1})", id, attempts));
+                                    if (LooksLikeClientChallenge(response))
+                                    {
+                                        try { Logger.Warn(string.Format("HLTB GetGamePageData id={0} - still Client Challenge after WebView (attempt={1})", id, attempts)); } catch { }
+                                        NotifyClientChallengeOnce();
+                                    }
+                                    else
+                                    {
+                                        Common.LogDebug(string.Format("HLTB GetGamePageData id={0} - extracted JSON empty or incomplete (attempt={1})", id, attempts));
+                                    }
+
                                     response = string.Empty;
                                 }
                             }
@@ -1757,46 +1807,319 @@ namespace HowLongToBeat.Services
                     return null;
                 }
 
-                var data = Serialization.FromJson<Dictionary<string, string>>(response);
-                if (data != null && data.TryGetValue("token", out string token) && !string.IsNullOrWhiteSpace(token))
+                Dictionary<string, string> headerParts;
+                if (TryParseAndCacheAuthInitResponse(response, apiEndpoint, out headerParts))
                 {
-                    data.TryGetValue("hpKey", out string hpKey);
-                    data.TryGetValue("hpVal", out string hpVal);
+                    return headerParts;
+                }
 
-                    var headerParts = new Dictionary<string, string>(StringComparer.Ordinal)
-                    {
-                        { "Token", token },
-                        { "Hpkey", hpKey ?? string.Empty },
-                        { "Hpval", hpVal ?? string.Empty }
-                    };
+                if (LooksLikeClientChallenge(response) || !LooksLikeJson(response))
+                {
+                    try { Logger.Warn($"HLTB search: auth init non-JSON/challenge for endpoint='{apiEndpoint}'; trying WebView fallback"); } catch { }
+                    Common.LogDebug($"HLTB search: auth init HTTP preview='{SafeStr(response)}'");
 
-                    lock (AuthTokenSync)
+                    string webViewResponse = await FetchAuthInitViaWebViewAsync(url).ConfigureAwait(false);
+                    if (TryParseAndCacheAuthInitResponse(webViewResponse, apiEndpoint, out headerParts))
                     {
-                        CachedAuthToken = token;
-                        CachedAuthTokenExpiry = DateTime.UtcNow.AddSeconds(90);
-                        CachedAuthEndpoint = apiEndpoint;
-                        CachedAuthHeaderParts = headerParts;
-                    }
-
-                    if (headerParts != null)
-                    {
-                        try { Common.LogDebug($"HLTB auth cache store endpoint='{apiEndpoint}' ttlSec=90 hasHp={(string.IsNullOrEmpty(hpKey) ? 0 : 1)}"); } catch { }
-                        PersistSearchApiEndpoint(apiEndpoint);
+                        try { Logger.Info($"HLTB search: auth init ok via WebView fallback endpoint='{apiEndpoint}'"); } catch { }
                         return headerParts;
                     }
 
-                    try { Logger.Warn($"HLTB search: auth init missing hpKey/hpVal for endpoint='{apiEndpoint}'"); } catch { }
+                    try { Logger.Warn($"HLTB search: auth init WebView fallback failed for endpoint='{apiEndpoint}'"); } catch { }
+                    NotifyClientChallengeOnce();
+                    return null;
                 }
-                else
-                {
-                    try { Logger.Warn($"HLTB search: auth init response missing token for endpoint='{apiEndpoint}'"); } catch { }
-                }
+
+                try { Logger.Warn($"HLTB search: auth init response missing token for endpoint='{apiEndpoint}'"); } catch { }
             }
             catch (Exception ex)
             {
                 Common.LogError(ex, false, true, PluginDatabase.PluginName);
             }
             return null;
+        }
+
+        /// <summary>
+        /// Returns whether the payload looks like a HowLongToBeat / Fingerprint Client Challenge page.
+        /// </summary>
+        private static bool LooksLikeClientChallenge(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            return text.IndexOf("Client Challenge", StringComparison.OrdinalIgnoreCase) >= 0
+                || text.IndexOf("/_fs-ch-", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// Parses auth-init JSON and stores token headers in the short-lived cache when valid.
+        /// </summary>
+        private bool TryParseAndCacheAuthInitResponse(string response, string apiEndpoint, out Dictionary<string, string> headerParts)
+        {
+            headerParts = null;
+            if (!LooksLikeJson(response))
+            {
+                return false;
+            }
+
+            try
+            {
+                if (response.IndexOf("Access Denied", StringComparison.OrdinalIgnoreCase) >= 0
+                    && response.IndexOf("token", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    return false;
+                }
+
+                Dictionary<string, string> data = Serialization.FromJson<Dictionary<string, string>>(response);
+                if (data == null || !data.TryGetValue("token", out string token) || string.IsNullOrWhiteSpace(token))
+                {
+                    return false;
+                }
+
+                data.TryGetValue("hpKey", out string hpKey);
+                data.TryGetValue("hpVal", out string hpVal);
+
+                headerParts = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    { "Token", token },
+                    { "Hpkey", hpKey ?? string.Empty },
+                    { "Hpval", hpVal ?? string.Empty }
+                };
+
+                lock (AuthTokenSync)
+                {
+                    CachedAuthToken = token;
+                    CachedAuthTokenExpiry = DateTime.UtcNow.AddSeconds(90);
+                    CachedAuthEndpoint = apiEndpoint;
+                    CachedAuthHeaderParts = headerParts;
+                }
+
+                try { Common.LogDebug($"HLTB auth cache store endpoint='{apiEndpoint}' ttlSec=90 hasHp={(string.IsNullOrEmpty(hpKey) ? 0 : 1)}"); } catch { }
+                PersistSearchApiEndpoint(apiEndpoint);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Common.LogDebug($"HLTB search: auth init JSON parse failed endpoint='{apiEndpoint}' preview='{SafeStr(response)}'");
+                Common.LogError(ex, false, false, PluginDatabase.PluginName);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Loads auth-init JSON from an offscreen WebView by opening the HLTB homepage (challenge), then calling <c>fetch</c> same-origin.
+        /// Direct navigation to <c>/api/.../init</c> returns Access Denied; in-page fetch matches browser search.
+        /// </summary>
+        private async Task<string> FetchAuthInitViaWebViewAsync(string url)
+        {
+            List<HttpCookie> cookies = CookiesTools.GetStoredCookies() ?? new List<HttpCookie>();
+            string initPath = url;
+            try
+            {
+                if (url.StartsWith(UrlBase, StringComparison.OrdinalIgnoreCase))
+                {
+                    initPath = url.Substring(UrlBase.Length);
+                    if (!initPath.StartsWith("/", StringComparison.Ordinal))
+                    {
+                        initPath = "/" + initPath;
+                    }
+                }
+            }
+            catch { }
+
+            string fetchScript =
+                "(async function(){" +
+                "try{" +
+                "var r=await fetch(" + Serialization.ToJson(initPath) + ",{credentials:'include',headers:{'Accept':'application/json'}});" +
+                "return await r.text();" +
+                "}catch(e){return 'ERROR:'+e;}" +
+                "})()";
+
+            WebViewSettings webViewSettings = new WebViewSettings
+            {
+                JavaScriptEnabled = true,
+                UserAgent = Web.UserAgent
+            };
+
+            using (IWebView webView = API.Instance.WebViews.CreateOffscreenView(webViewSettings))
+            {
+                cookies.ForEach(x =>
+                {
+                    try
+                    {
+                        string domain = x.Domain != null && x.Domain.StartsWith(".") ? x.Domain.Substring(1) : x.Domain;
+                        webView.SetCookies("https://" + domain, x);
+                    }
+                    catch { }
+                });
+
+                webView.NavigateAndWait(UrlBase);
+                Common.LogDebug("HLTB search: auth init WebView navigated to homepage for challenge");
+
+                // Allow Fingerprint / challenge scripts to settle.
+                for (int i = 0; i < 20; i++)
+                {
+                    try
+                    {
+                        JavaScriptEvaluationResult probe = await webView.EvaluateScriptAsync(
+                            "(function(){var t=document.title||'';var h=document.documentElement?document.documentElement.innerHTML:'';" +
+                            "return {title:t, challenge:t.indexOf('Client Challenge')>=0||h.indexOf('/_fs-ch-')>=0};})()").ConfigureAwait(false);
+
+                        if (probe != null && probe.Success && probe.Result != null)
+                        {
+                            string probeJson = Serialization.ToJson(probe.Result);
+                            if (probeJson.IndexOf("\"challenge\":false", StringComparison.OrdinalIgnoreCase) >= 0
+                                || probeJson.IndexOf("challenge\":false", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                break;
+                            }
+
+                            Common.LogDebug($"HLTB search: auth init WebView still challenging probe={SafeStr(probeJson)}");
+                        }
+                    }
+                    catch { }
+
+                    await Task.Delay(500).ConfigureAwait(false);
+                }
+
+                JavaScriptEvaluationResult js = await webView.EvaluateScriptAsync(fetchScript).ConfigureAwait(false);
+                string body = js != null && js.Success && js.Result != null ? js.Result.ToString() : null;
+                Common.LogDebug($"HLTB search: auth init WebView fetch responseLen={body?.Length ?? 0} preview='{SafeStr(body)}'");
+
+                PersistHltbWebViewCookies(webView.GetCookies(), "auth init WebView fetch");
+                return body;
+            }
+        }
+
+        /// <summary>
+        /// Persists only HowLongToBeat-domain cookies from a WebView jar (avoids polluting the store with third-party cookies).
+        /// </summary>
+        private void PersistHltbWebViewCookies(List<HttpCookie> refreshed, string context)
+        {
+            if (refreshed == null || refreshed.Count == 0)
+            {
+                return;
+            }
+
+            List<HttpCookie> filtered = refreshed
+                .Where(c => c != null
+                    && !string.IsNullOrEmpty(c.Domain)
+                    && c.Domain.IndexOf("howlongtobeat", StringComparison.OrdinalIgnoreCase) >= 0)
+                .ToList();
+
+            if (filtered.Count == 0)
+            {
+                return;
+            }
+
+            CookiesTools.SetStoredCookies(filtered);
+            LogCookieSummary(context, filtered);
+        }
+
+        /// <summary>
+        /// Performs auth-init + search POST in one offscreen WebView session (token bound to the same browser context).
+        /// </summary>
+        private async Task<string> PostSearchViaWebViewAsync(string searchEndpoint, string serializedBody)
+        {
+            List<HttpCookie> cookies = CookiesTools.GetStoredCookies() ?? new List<HttpCookie>();
+            string endpoint = searchEndpoint ?? SearchEndPoint;
+            if (!endpoint.StartsWith("/", StringComparison.Ordinal))
+            {
+                endpoint = "/" + endpoint;
+            }
+
+            string initPath = endpoint + "/init?t=" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            // Rebuild body with hp fields from a fresh init inside the WebView when possible.
+            string bodyTemplate = serializedBody ?? "{}";
+
+            string combinedScript =
+                "(async function(){" +
+                "try{" +
+                "var init=await fetch(" + Serialization.ToJson(initPath) + ",{credentials:'include',headers:{'Accept':'application/json'}});" +
+                "var initText=await init.text();" +
+                "var auth=null; try{auth=JSON.parse(initText);}catch(e){return 'ERROR:init-parse:'+initText;}" +
+                "if(!auth||!auth.token){return 'ERROR:init-token:'+initText;}" +
+                "var headers={'Accept':'application/json','Content-Type':'application/json','x-auth-token':auth.token};" +
+                "var bodyObj=null; try{bodyObj=JSON.parse(" + Serialization.ToJson(bodyTemplate) + ");}catch(e){bodyObj={};}" +
+                "if(auth.hpKey&&auth.hpVal){headers['x-hp-key']=auth.hpKey;headers['x-hp-val']=auth.hpVal;bodyObj[auth.hpKey]=auth.hpVal;}" +
+                "var r=await fetch(" + Serialization.ToJson(endpoint) + ",{method:'POST',credentials:'include',headers:headers,body:JSON.stringify(bodyObj)});" +
+                "return await r.text();" +
+                "}catch(e){return 'ERROR:'+e;}" +
+                "})()";
+
+            WebViewSettings webViewSettings = new WebViewSettings
+            {
+                JavaScriptEnabled = true,
+                UserAgent = Web.UserAgent
+            };
+
+            using (IWebView webView = API.Instance.WebViews.CreateOffscreenView(webViewSettings))
+            {
+                cookies.ForEach(x =>
+                {
+                    try
+                    {
+                        string domain = x.Domain != null && x.Domain.StartsWith(".") ? x.Domain.Substring(1) : x.Domain;
+                        webView.SetCookies("https://" + domain, x);
+                    }
+                    catch { }
+                });
+
+                webView.NavigateAndWait(UrlBase);
+                Common.LogDebug($"HLTB search: WebView POST navigated homepage endpoint='{endpoint}'");
+                await Task.Delay(500).ConfigureAwait(false);
+
+                JavaScriptEvaluationResult js = await webView.EvaluateScriptAsync(combinedScript).ConfigureAwait(false);
+                string body = js != null && js.Success && js.Result != null ? js.Result.ToString() : null;
+                Common.LogDebug($"HLTB search: WebView POST responseLen={body?.Length ?? 0} preview='{SafeStr(body)}'");
+                PersistHltbWebViewCookies(webView.GetCookies(), "search WebView POST");
+                return body;
+            }
+        }
+
+        /// <summary>
+        /// Shows a throttled error notification when HowLongToBeat returns a Client Challenge page.
+        /// </summary>
+        private void NotifyClientChallengeOnce()
+        {
+            try
+            {
+                DateTime now = DateTime.UtcNow;
+                if (now - _lastClientChallengeNotifyUtc < ClientChallengeNotifyCooldown)
+                {
+                    return;
+                }
+
+                _lastClientChallengeNotifyUtc = now;
+                API.Instance.Notifications.Add(new NotificationMessage(
+                    $"{PluginDatabase.PluginName}-ClientChallenge",
+                    PluginDatabase.PluginName + Environment.NewLine + ResourceProvider.GetString("LOCHowLongToBeatErrorClientChallenge"),
+                    NotificationType.Error,
+                    () => PluginDatabase.Plugin.OpenSettingsView()
+                ));
+            }
+            catch (Exception ex)
+            {
+                Common.LogError(ex, false, false, PluginDatabase.PluginName);
+            }
+        }
+
+        /// <summary>
+        /// Clears the short-lived search auth token cache so the next call re-inits (HTTP then WebView fallback).
+        /// </summary>
+        private void ClearCachedAuthToken(string reason)
+        {
+            lock (AuthTokenSync)
+            {
+                CachedAuthToken = null;
+                CachedAuthHeaderParts = null;
+                CachedAuthEndpoint = null;
+                CachedAuthTokenExpiry = DateTime.MinValue;
+            }
+
+            try { Common.LogDebug($"HLTB auth cache cleared reason='{reason}'"); } catch { }
         }
 
 
@@ -2151,6 +2474,7 @@ namespace HowLongToBeat.Services
                 Tuple<Dictionary<string, string>, string> authResolution = await ResolveSearchAuthHeadersAsync(name).ConfigureAwait(false);
                 if (authResolution == null)
                 {
+                    try { Logger.Warn($"ApiSearch: auth unavailable for '{name}'; search aborted"); } catch { }
                     return null;
                 }
 
@@ -2231,6 +2555,27 @@ namespace HowLongToBeat.Services
                     string json = postResult.body ?? string.Empty;
                     int statusCode = postResult.status;
                     string retryAfterHeader = postResult.retry;
+
+                    if (LooksLikeClientChallenge(json) || (statusCode == 200 && !string.IsNullOrEmpty(json) && !LooksLikeJson(json)))
+                    {
+                        try { Logger.Warn($"ApiSearch: Client Challenge or non-JSON body for '{name}' status={statusCode}; retrying POST via WebView"); } catch { }
+                        Common.LogDebug($"ApiSearch: challenge preview='{SafeStr(json)}'");
+                        ClearCachedAuthToken("ApiSearch Client Challenge");
+
+                        string webViewJson = await PostSearchViaWebViewAsync(searchUrl, serializedBody).ConfigureAwait(false);
+                        if (LooksLikeJson(webViewJson) && !LooksLikeClientChallenge(webViewJson))
+                        {
+                            json = webViewJson;
+                            statusCode = 200;
+                            try { Logger.Info($"ApiSearch: WebView POST ok for '{name}'"); } catch { }
+                        }
+                        else
+                        {
+                            try { Logger.Warn($"ApiSearch: still blocked by Client Challenge for '{name}' after WebView POST"); } catch { }
+                            NotifyClientChallengeOnce();
+                            return null;
+                        }
+                    }
 
                     try
                     {
