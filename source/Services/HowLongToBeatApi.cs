@@ -1854,6 +1854,227 @@ namespace HowLongToBeat.Services
         }
 
         /// <summary>
+        /// Returns true when <paramref name="bytes"/> match common image signatures (JPEG/PNG/GIF/WEBP/BMP).
+        /// </summary>
+        public static bool LooksLikeImageBytes(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length < 4)
+            {
+                return false;
+            }
+
+            // JPEG
+            if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+            {
+                return true;
+            }
+
+            // PNG
+            if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+            {
+                return true;
+            }
+
+            // GIF
+            if (bytes[0] == (byte)'G' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F')
+            {
+                return true;
+            }
+
+            // BMP
+            if (bytes[0] == (byte)'B' && bytes[1] == (byte)'M')
+            {
+                return true;
+            }
+
+            // WEBP (RIFF....WEBP)
+            if (bytes.Length >= 12
+                && bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F'
+                && bytes[8] == (byte)'W' && bytes[9] == (byte)'E' && bytes[10] == (byte)'B' && bytes[11] == (byte)'P')
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Returns true when payload looks like HTML or an HLTB Client Challenge page (not an image).
+        /// </summary>
+        public static bool LooksLikeHtmlOrChallengeBytes(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0)
+            {
+                return false;
+            }
+
+            if (LooksLikeImageBytes(bytes))
+            {
+                return false;
+            }
+
+            int sampleLen = Math.Min(bytes.Length, 512);
+            string sample;
+            try
+            {
+                sample = Encoding.UTF8.GetString(bytes, 0, sampleLen);
+            }
+            catch
+            {
+                return bytes[0] == (byte)'<' || bytes[0] == 0x3C;
+            }
+
+            if (LooksLikeClientChallenge(sample))
+            {
+                return true;
+            }
+
+            string trimmed = sample.TrimStart();
+            return trimmed.StartsWith("<", StringComparison.Ordinal)
+                || trimmed.StartsWith("<!", StringComparison.OrdinalIgnoreCase)
+                || trimmed.IndexOf("<html", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// Downloads cover bytes with stored HLTB session cookies (HttpClient). Returns null when payload is missing or non-image.
+        /// </summary>
+        public async Task<byte[]> TryDownloadCoverBytesWithCookiesAsync(string imageUrl, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            if (string.IsNullOrWhiteSpace(imageUrl))
+            {
+                return null;
+            }
+
+            try
+            {
+                List<HttpCookie> cookies = CookiesTools.GetStoredCookies();
+                using (Stream stream = await Web.DownloadFileStream(imageUrl, cookies).ConfigureAwait(false))
+                {
+                    if (stream == null)
+                    {
+                        return null;
+                    }
+
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        await stream.CopyToAsync(ms).ConfigureAwait(false);
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            return null;
+                        }
+
+                        byte[] bytes = ms.ToArray();
+                        if (!LooksLikeImageBytes(bytes) || LooksLikeHtmlOrChallengeBytes(bytes))
+                        {
+                            return null;
+                        }
+
+                        return bytes;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Common.LogError(ex, false, false, PluginDatabase.PluginName);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Downloads a remote HLTB cover via offscreen WebView (homepage challenge then <c>fetch</c>), returning raw image bytes or null.
+        /// </summary>
+        public async Task<byte[]> FetchCoverBytesViaWebViewAsync(string imageUrl)
+        {
+            if (string.IsNullOrWhiteSpace(imageUrl))
+            {
+                return null;
+            }
+
+            List<HttpCookie> cookies = CookiesTools.GetStoredCookies() ?? new List<HttpCookie>();
+            string fetchUrl = imageUrl;
+            try
+            {
+                if (imageUrl.StartsWith(UrlBase, StringComparison.OrdinalIgnoreCase))
+                {
+                    fetchUrl = imageUrl.Substring(UrlBase.Length);
+                    if (!fetchUrl.StartsWith("/", StringComparison.Ordinal))
+                    {
+                        fetchUrl = "/" + fetchUrl;
+                    }
+                }
+            }
+            catch { }
+
+            string fetchScript =
+                "(async function(){" +
+                "try{" +
+                "var r=await fetch(" + Serialization.ToJson(fetchUrl) + ",{credentials:'include'});" +
+                "var ct=(r.headers.get('content-type')||'').toLowerCase();" +
+                "var buf=await r.arrayBuffer();" +
+                "var u=new Uint8Array(buf);" +
+                "if(ct.indexOf('text/html')>=0||(u.length>0&&u[0]===0x3c)){return 'ERROR:challenge';}" +
+                "var s='';for(var i=0;i<u.length;i++){s+=String.fromCharCode(u[i]);}" +
+                "return btoa(s);" +
+                "}catch(e){return 'ERROR:'+e;}" +
+                "})()";
+
+            WebViewSettings webViewSettings = new WebViewSettings
+            {
+                JavaScriptEnabled = true,
+                UserAgent = Web.UserAgent
+            };
+
+            using (IWebView webView = API.Instance.WebViews.CreateOffscreenView(webViewSettings))
+            {
+                cookies.ForEach(x =>
+                {
+                    try
+                    {
+                        string domain = x.Domain != null && x.Domain.StartsWith(".") ? x.Domain.Substring(1) : x.Domain;
+                        webView.SetCookies("https://" + domain, x);
+                    }
+                    catch { }
+                });
+
+                webView.NavigateAndWait(UrlBase);
+                Common.LogDebug("HLTB cover: WebView navigated homepage for challenge");
+                await Task.Delay(500).ConfigureAwait(false);
+
+                JavaScriptEvaluationResult js = await webView.EvaluateScriptAsync(fetchScript).ConfigureAwait(false);
+                string body = js != null && js.Success && js.Result != null ? js.Result.ToString() : null;
+                PersistHltbWebViewCookies(webView.GetCookies(), "cover WebView fetch");
+
+                if (string.IsNullOrEmpty(body) || body.StartsWith("ERROR:", StringComparison.Ordinal))
+                {
+                    try { Logger.Warn($"HLTB cover: WebView fetch failed preview='{(body == null ? "" : (body.Length > 80 ? body.Substring(0, 80) : body))}'"); } catch { }
+                    return null;
+                }
+
+                try
+                {
+                    byte[] decoded = Convert.FromBase64String(body);
+                    if (LooksLikeHtmlOrChallengeBytes(decoded) || !LooksLikeImageBytes(decoded))
+                    {
+                        try { Logger.Warn($"HLTB cover: WebView payload still non-image len={decoded?.Length ?? 0}"); } catch { }
+                        return null;
+                    }
+
+                    try { Logger.Info($"HLTB cover: WebView fetch ok len={decoded.Length}"); } catch { }
+                    return decoded;
+                }
+                catch (Exception ex)
+                {
+                    Common.LogError(ex, false, false, PluginDatabase.PluginName);
+                    return null;
+                }
+            }
+        }
+
+        /// <summary>
         /// Parses auth-init JSON and stores token headers in the short-lived cache when valid.
         /// </summary>
         private bool TryParseAndCacheAuthInitResponse(string response, string apiEndpoint, out Dictionary<string, string> headerParts)

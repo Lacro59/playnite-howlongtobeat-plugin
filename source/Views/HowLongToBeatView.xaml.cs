@@ -132,8 +132,10 @@ namespace HowLongToBeat.Views
                 }
 
                 byte[] bytes = null;
+                bool remoteHttp = Uri.IsWellFormedUriString(path, UriKind.Absolute)
+                    && (path.StartsWith("http:", StringComparison.OrdinalIgnoreCase) || path.StartsWith("https:", StringComparison.OrdinalIgnoreCase));
 
-                if (Uri.IsWellFormedUriString(path, UriKind.Absolute) && (path.StartsWith("http:", StringComparison.OrdinalIgnoreCase) || path.StartsWith("https:", StringComparison.OrdinalIgnoreCase)))
+                if (remoteHttp)
                 {
                     Common.LogDebug($"LoadCoverAsync: downloading remote url '{path}'");
                     try
@@ -146,7 +148,13 @@ namespace HowLongToBeat.Views
                             }
                             else
                             {
+                                string contentType = resp.Content.Headers.ContentType?.MediaType;
                                 bytes = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                                if (!string.IsNullOrEmpty(contentType)
+                                    && contentType.IndexOf("html", StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    Common.LogDebug($"LoadCoverAsync: Content-Type '{contentType}' treated as non-image");
+                                }
                             }
                         }
                     }
@@ -159,6 +167,53 @@ namespace HowLongToBeat.Views
                     {
                         Common.LogError(ex, false, true, PluginDatabase.PluginName);
                         bytes = null;
+                    }
+
+                    if (HowLongToBeatApi.LooksLikeHtmlOrChallengeBytes(bytes) || !HowLongToBeatApi.LooksLikeImageBytes(bytes))
+                    {
+                        try
+                        {
+                            LogManager.GetLogger().Warn($"LoadCoverAsync: non-image/challenge payload for '{path}' len={bytes?.Length ?? 0}; trying cookies then WebView");
+                        }
+                        catch { }
+
+                        bytes = null;
+                        try
+                        {
+                            HowLongToBeatApi api = PluginDatabase?.HowLongToBeatApi;
+                            if (api != null && !token.IsCancellationRequested)
+                            {
+                                byte[] cookieBytes = await api.TryDownloadCoverBytesWithCookiesAsync(path, token).ConfigureAwait(false);
+                                if (HowLongToBeatApi.LooksLikeImageBytes(cookieBytes))
+                                {
+                                    bytes = cookieBytes;
+                                    Common.LogDebug($"LoadCoverAsync: cookie retry ok len={bytes.Length}");
+                                }
+                                else
+                                {
+                                    byte[] wvBytes = await api.FetchCoverBytesViaWebViewAsync(path).ConfigureAwait(false);
+                                    if (HowLongToBeatApi.LooksLikeImageBytes(wvBytes))
+                                    {
+                                        bytes = wvBytes;
+                                        Common.LogDebug($"LoadCoverAsync: WebView cover ok len={bytes.Length}");
+                                    }
+                                    else
+                                    {
+                                        try { LogManager.GetLogger().Warn($"LoadCoverAsync: cover still unavailable after WebView for '{path}'"); } catch { }
+                                    }
+                                }
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            Common.LogDebug("LoadCoverAsync: cancelled during cover fallback");
+                            return;
+                        }
+                        catch (Exception ex)
+                        {
+                            Common.LogError(ex, false, true, PluginDatabase.PluginName);
+                            bytes = null;
+                        }
                     }
                 }
                 else if (File.Exists(path))
@@ -204,9 +259,17 @@ namespace HowLongToBeat.Views
                     return;
                 }
 
-                if (bytes == null || bytes.Length == 0)
+                if (bytes == null || bytes.Length == 0 || !HowLongToBeatApi.LooksLikeImageBytes(bytes))
                 {
-                    Common.LogDebug("LoadCoverAsync: no bytes loaded");
+                    if (bytes != null && bytes.Length > 0 && HowLongToBeatApi.LooksLikeHtmlOrChallengeBytes(bytes))
+                    {
+                        try { LogManager.GetLogger().Warn($"LoadCoverAsync: skip WIC decode for challenge/HTML payload len={bytes.Length}"); } catch { }
+                    }
+                    else
+                    {
+                        Common.LogDebug("LoadCoverAsync: no image bytes loaded");
+                    }
+
                     if (Dispatcher != null)
                     {
                         await Dispatcher.InvokeAsync(new Action(() => img.Source = null));
@@ -215,43 +278,41 @@ namespace HowLongToBeat.Views
                 }
 
                 BitmapImage bmp = null;
-                if (bytes != null && bytes.Length > 0)
+                try
                 {
-                    try
+                    bmp = await Task.Run(() =>
                     {
-                        bmp = await Task.Run(() =>
+                        try
                         {
-                            try
+                            using (var ms = new MemoryStream(bytes))
                             {
-                                using (var ms = new MemoryStream(bytes))
-                                {
-                                    var b = new BitmapImage();
-                                    b.BeginInit();
-                                    b.CacheOption = BitmapCacheOption.OnLoad;
-                                    b.CreateOptions = BitmapCreateOptions.None;
-                                    b.StreamSource = ms;
-                                    b.EndInit();
-                                    b.Freeze();
-                                    return b;
-                                }
+                                var b = new BitmapImage();
+                                b.BeginInit();
+                                b.CacheOption = BitmapCacheOption.OnLoad;
+                                b.CreateOptions = BitmapCreateOptions.None;
+                                b.StreamSource = ms;
+                                b.EndInit();
+                                b.Freeze();
+                                return b;
                             }
-                            catch (Exception ex)
-                            {
-                                Common.LogError(ex, false, true, PluginDatabase.PluginName);
-                                return null;
-                            }
-                        }).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        Common.LogDebug("LoadCoverAsync: cancelled during bitmap creation");
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        Common.LogError(ex, false, true, PluginDatabase.PluginName);
-                        bmp = null;
-                    }
+                        }
+                        catch (Exception ex)
+                        {
+                            // Unexpected decode failure after magic-byte guard — keep Error.
+                            Common.LogError(ex, false, true, PluginDatabase.PluginName);
+                            return null;
+                        }
+                    }, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    Common.LogDebug("LoadCoverAsync: cancelled during bitmap creation");
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Common.LogError(ex, false, true, PluginDatabase.PluginName);
+                    bmp = null;
                 }
 
                 if (token.IsCancellationRequested)
