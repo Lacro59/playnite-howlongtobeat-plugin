@@ -1,16 +1,32 @@
 # Local agent workspaces (not versioned — copy/sync manually or via
 # ai-shared/scripts/sync-versioned.ps1)
 .ai/
+.agents/
 .tasks/
 .study/
 .cursor/
 .scripts/
+.docs/
+.assets/
+.issues/
 .cursorignore
 .semgrep/
 .semgrepignore
+.graphifyignore
+
+# Secrets locaux d'outillage (tokens API)
+.env
+.env.*
+!.env.example
+
+# Local clones of repos cited by an analysis (own graph, not synced)
+.projects/
 
 # Graphify (local graph — regenerate with `graphify update .`)
 graphify-out/
+
+# rumdl (markdown linter cache)
+.rumdl_cache/
 
 # Playnite plugin
 [Originals]/
@@ -24,6 +40,7 @@ graphify-out/
 *.userprefs
 
 # Build results
+build/out/
 [Dd]ebug/
 [Dd]ebugPublic/
 [Rr]elease/
