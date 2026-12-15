@@ -1,4 +1,4 @@
-﻿using CommonPluginsShared;
+using CommonPluginsShared;
 using CommonPluginsShared.Interfaces;
 using CommonPluginsShared.Models;
 using CommonPluginsShared.Plugins;
@@ -632,7 +632,7 @@ namespace HowLongToBeat
         [DontSerialize]
         public string TimeToBeatFormat { get => _timeToBeatFormat; set => SetValue(ref _timeToBeatFormat, value); }
 
-        #endregion  
+        #endregion
     }
 
 
@@ -674,8 +674,7 @@ namespace HowLongToBeat
             // LoadPluginSettings returns null if not saved data is available.
             Settings = savedSettings ?? new HowLongToBeatSettings();
 
-            if (FilterSettingsNestedMigration.TryMigrateFromLegacyFlatConfig(Settings, plugin.GetPluginUserDataPath())
-                || Settings.MigrateLegacyFilterSortSettings()
+            if (Settings.MigrateLegacyFilterSortSettings()
                 || Settings.SyncStorefrontElementsFromLegacy()
                 || Settings.MigrateLegacyToHltbListSyncOptions()
                 || Settings.MigrateLegacyGameStatusToHltbLists())
