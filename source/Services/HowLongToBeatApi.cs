@@ -1898,6 +1898,100 @@ namespace HowLongToBeat.Services
             return false;
         }
 
+        #region Session cover bytes cache
+
+        private const int CoverCacheMaxEntries = 48;
+        private const long CoverCacheMaxTotalBytes = 12L * 1024 * 1024;
+
+        private static readonly ConcurrentDictionary<string, byte[]> CoverBytesSessionCache =
+            new ConcurrentDictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly object CoverBytesSessionCacheLock = new object();
+        private static long CoverBytesSessionCacheTotalBytes;
+
+        /// <summary>
+        /// Tries to get previously fetched image bytes for a cover URL (current Playnite session).
+        /// </summary>
+        /// <param name="imageUrl">Remote cover URL.</param>
+        /// <param name="bytes">Cached image bytes when found.</param>
+        /// <returns>True when a validated image payload is available.</returns>
+        public static bool TryGetCachedCoverBytes(string imageUrl, out byte[] bytes)
+        {
+            bytes = null;
+            if (string.IsNullOrWhiteSpace(imageUrl))
+            {
+                return false;
+            }
+
+            byte[] cached;
+            if (!CoverBytesSessionCache.TryGetValue(imageUrl, out cached) || cached == null || cached.Length == 0)
+            {
+                return false;
+            }
+
+            if (!LooksLikeImageBytes(cached))
+            {
+                return false;
+            }
+
+            bytes = cached;
+            return true;
+        }
+
+        /// <summary>
+        /// Stores validated image bytes for a cover URL for the current Playnite session (bounded).
+        /// </summary>
+        /// <param name="imageUrl">Remote cover URL.</param>
+        /// <param name="bytes">Image bytes to cache.</param>
+        public static void CacheCoverBytes(string imageUrl, byte[] bytes)
+        {
+            if (string.IsNullOrWhiteSpace(imageUrl) || bytes == null || bytes.Length == 0 || !LooksLikeImageBytes(bytes))
+            {
+                return;
+            }
+
+            lock (CoverBytesSessionCacheLock)
+            {
+                byte[] existing;
+                if (CoverBytesSessionCache.TryGetValue(imageUrl, out existing) && existing != null)
+                {
+                    CoverBytesSessionCacheTotalBytes -= existing.Length;
+                }
+
+                while ((CoverBytesSessionCache.Count >= CoverCacheMaxEntries
+                    || CoverBytesSessionCacheTotalBytes + bytes.Length > CoverCacheMaxTotalBytes)
+                    && CoverBytesSessionCache.Count > 0)
+                {
+                    string keyToRemove = null;
+                    foreach (string key in CoverBytesSessionCache.Keys)
+                    {
+                        keyToRemove = key;
+                        break;
+                    }
+
+                    if (keyToRemove == null)
+                    {
+                        break;
+                    }
+
+                    byte[] removed;
+                    if (CoverBytesSessionCache.TryRemove(keyToRemove, out removed) && removed != null)
+                    {
+                        CoverBytesSessionCacheTotalBytes -= removed.Length;
+                    }
+                }
+
+                CoverBytesSessionCache[imageUrl] = bytes;
+                CoverBytesSessionCacheTotalBytes += bytes.Length;
+                if (CoverBytesSessionCacheTotalBytes < 0)
+                {
+                    CoverBytesSessionCacheTotalBytes = 0;
+                }
+            }
+        }
+
+        #endregion
+
         /// <summary>
         /// Returns true when payload looks like HTML or an HLTB Client Challenge page (not an image).
         /// </summary>

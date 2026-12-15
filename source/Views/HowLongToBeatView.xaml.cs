@@ -34,6 +34,8 @@ namespace HowLongToBeat.Views
         private GameHowLongToBeat GameHowLongToBeat { get; set; }
         private CancellationTokenSource _coverLoadCts;
         private HowLongToBeatViewData _viewDataContext;
+        private string _coverPathInFlight = string.Empty;
+        private string _coverPathApplied = string.Empty;
 
 
         public HowLongToBeatView(GameHowLongToBeat gameHowLongToBeat)
@@ -55,6 +57,14 @@ namespace HowLongToBeat.Views
 
         private void SetCoverImageSource(string path)
         {
+            string normalized = path ?? string.Empty;
+            if (string.Equals(normalized, _coverPathInFlight, StringComparison.Ordinal)
+                || string.Equals(normalized, _coverPathApplied, StringComparison.Ordinal))
+            {
+                Common.LogDebug($"SetCoverImageSource: skip duplicate path='{path}'");
+                return;
+            }
+
             try
             {
                 Common.LogDebug($"SetCoverImageSource request for path='{path}'");
@@ -64,9 +74,25 @@ namespace HowLongToBeat.Views
             }
             catch { }
 
+            _coverPathInFlight = normalized;
+            _coverPathApplied = string.Empty;
             _coverLoadCts = new CancellationTokenSource();
-            var token = _coverLoadCts.Token;
+            CancellationToken token = _coverLoadCts.Token;
             _ = LoadCoverAsync(path, token);
+        }
+
+        private void MarkCoverLoadFinished(string path, bool applied)
+        {
+            string normalized = path ?? string.Empty;
+            if (string.Equals(_coverPathInFlight, normalized, StringComparison.Ordinal))
+            {
+                _coverPathInFlight = string.Empty;
+            }
+
+            if (applied)
+            {
+                _coverPathApplied = normalized;
+            }
         }
 
         private static readonly HttpClient _sharedHttpClient = new HttpClient();
@@ -101,6 +127,7 @@ namespace HowLongToBeat.Views
                 if (img == null || token.IsCancellationRequested)
                 {
                     Common.LogDebug("LoadCoverAsync: image control missing or cancelled");
+                    MarkCoverLoadFinished(path, false);
                     return;
                 }
 
@@ -128,6 +155,8 @@ namespace HowLongToBeat.Views
                     {
                         await Dispatcher.InvokeAsync(new Action(() => img.Source = null));
                     }
+
+                    MarkCoverLoadFinished(path, string.IsNullOrEmpty(path) && !token.IsCancellationRequested);
                     return;
                 }
 
@@ -137,82 +166,124 @@ namespace HowLongToBeat.Views
 
                 if (remoteHttp)
                 {
-                    Common.LogDebug($"LoadCoverAsync: downloading remote url '{path}'");
-                    try
+                    if (HowLongToBeatApi.TryGetCachedCoverBytes(path, out bytes))
                     {
-                        using (var resp = await _sharedHttpClient.GetAsync(path, HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false))
-                        {
-                            if (!resp.IsSuccessStatusCode)
-                            {
-                                Common.LogDebug($"LoadCoverAsync: HTTP {(int)resp.StatusCode} for '{path}'");
-                            }
-                            else
-                            {
-                                string contentType = resp.Content.Headers.ContentType?.MediaType;
-                                bytes = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-                                if (!string.IsNullOrEmpty(contentType)
-                                    && contentType.IndexOf("html", StringComparison.OrdinalIgnoreCase) >= 0)
-                                {
-                                    Common.LogDebug($"LoadCoverAsync: Content-Type '{contentType}' treated as non-image");
-                                }
-                            }
-                        }
+                        Common.LogDebug($"LoadCoverAsync: session cache hit len={bytes.Length} path='{path}'");
                     }
-                    catch (OperationCanceledException)
+                    else
                     {
-                        Common.LogDebug("LoadCoverAsync: cancelled during download");
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        Common.LogError(ex, false, true, PluginDatabase.PluginName);
                         bytes = null;
-                    }
-
-                    if (HowLongToBeatApi.LooksLikeHtmlOrChallengeBytes(bytes) || !HowLongToBeatApi.LooksLikeImageBytes(bytes))
-                    {
+                        bool firstGetContentTypeHtml = false;
+                        Common.LogDebug($"LoadCoverAsync: downloading remote url '{path}'");
                         try
                         {
-                            LogManager.GetLogger().Warn($"LoadCoverAsync: non-image/challenge payload for '{path}' len={bytes?.Length ?? 0}; trying cookies then WebView");
-                        }
-                        catch { }
-
-                        bytes = null;
-                        try
-                        {
-                            HowLongToBeatApi api = PluginDatabase?.HowLongToBeatApi;
-                            if (api != null && !token.IsCancellationRequested)
+                            using (var resp = await _sharedHttpClient.GetAsync(path, HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false))
                             {
-                                byte[] cookieBytes = await api.TryDownloadCoverBytesWithCookiesAsync(path, token).ConfigureAwait(false);
-                                if (HowLongToBeatApi.LooksLikeImageBytes(cookieBytes))
+                                if (!resp.IsSuccessStatusCode)
                                 {
-                                    bytes = cookieBytes;
-                                    Common.LogDebug($"LoadCoverAsync: cookie retry ok len={bytes.Length}");
+                                    Common.LogDebug($"LoadCoverAsync: HTTP {(int)resp.StatusCode} for '{path}'");
                                 }
                                 else
                                 {
-                                    byte[] wvBytes = await api.FetchCoverBytesViaWebViewAsync(path).ConfigureAwait(false);
-                                    if (HowLongToBeatApi.LooksLikeImageBytes(wvBytes))
+                                    string contentType = resp.Content.Headers.ContentType?.MediaType;
+                                    bytes = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                                    if (!string.IsNullOrEmpty(contentType)
+                                        && contentType.IndexOf("html", StringComparison.OrdinalIgnoreCase) >= 0)
                                     {
-                                        bytes = wvBytes;
-                                        Common.LogDebug($"LoadCoverAsync: WebView cover ok len={bytes.Length}");
-                                    }
-                                    else
-                                    {
-                                        try { LogManager.GetLogger().Warn($"LoadCoverAsync: cover still unavailable after WebView for '{path}'"); } catch { }
+                                        firstGetContentTypeHtml = true;
+                                        Common.LogDebug($"LoadCoverAsync: Content-Type '{contentType}' treated as non-image");
                                     }
                                 }
                             }
                         }
                         catch (OperationCanceledException)
                         {
-                            Common.LogDebug("LoadCoverAsync: cancelled during cover fallback");
+                            Common.LogDebug("LoadCoverAsync: cancelled during download");
+                            MarkCoverLoadFinished(path, false);
                             return;
                         }
                         catch (Exception ex)
                         {
                             Common.LogError(ex, false, true, PluginDatabase.PluginName);
                             bytes = null;
+                        }
+
+                        bool firstGetHtmlChallenge = (firstGetContentTypeHtml && !HowLongToBeatApi.LooksLikeImageBytes(bytes))
+                            || HowLongToBeatApi.LooksLikeHtmlOrChallengeBytes(bytes);
+
+                        if (firstGetHtmlChallenge || !HowLongToBeatApi.LooksLikeImageBytes(bytes))
+                        {
+                            bytes = null;
+                            try
+                            {
+                                HowLongToBeatApi api = PluginDatabase?.HowLongToBeatApi;
+                                if (api != null && !token.IsCancellationRequested)
+                                {
+                                    if (firstGetHtmlChallenge)
+                                    {
+                                        try
+                                        {
+                                            LogManager.GetLogger().Warn($"LoadCoverAsync: HTML/challenge on first GET for '{path}'; skipping cookie retry → WebView");
+                                        }
+                                        catch { }
+
+                                        byte[] wvBytes = await api.FetchCoverBytesViaWebViewAsync(path).ConfigureAwait(false);
+                                        if (HowLongToBeatApi.LooksLikeImageBytes(wvBytes))
+                                        {
+                                            bytes = wvBytes;
+                                            Common.LogDebug($"LoadCoverAsync: WebView cover ok len={bytes.Length}");
+                                        }
+                                        else
+                                        {
+                                            try { LogManager.GetLogger().Warn($"LoadCoverAsync: cover still unavailable after WebView for '{path}'"); } catch { }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        try
+                                        {
+                                            LogManager.GetLogger().Warn($"LoadCoverAsync: non-image payload for '{path}'; trying cookies then WebView");
+                                        }
+                                        catch { }
+
+                                        byte[] cookieBytes = await api.TryDownloadCoverBytesWithCookiesAsync(path, token).ConfigureAwait(false);
+                                        if (HowLongToBeatApi.LooksLikeImageBytes(cookieBytes))
+                                        {
+                                            bytes = cookieBytes;
+                                            Common.LogDebug($"LoadCoverAsync: cookie retry ok len={bytes.Length}");
+                                        }
+                                        else
+                                        {
+                                            byte[] wvBytes = await api.FetchCoverBytesViaWebViewAsync(path).ConfigureAwait(false);
+                                            if (HowLongToBeatApi.LooksLikeImageBytes(wvBytes))
+                                            {
+                                                bytes = wvBytes;
+                                                Common.LogDebug($"LoadCoverAsync: WebView cover ok len={bytes.Length}");
+                                            }
+                                            else
+                                            {
+                                                try { LogManager.GetLogger().Warn($"LoadCoverAsync: cover still unavailable after WebView for '{path}'"); } catch { }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                Common.LogDebug("LoadCoverAsync: cancelled during cover fallback");
+                                MarkCoverLoadFinished(path, false);
+                                return;
+                            }
+                            catch (Exception ex)
+                            {
+                                Common.LogError(ex, false, true, PluginDatabase.PluginName);
+                                bytes = null;
+                            }
+                        }
+
+                        if (HowLongToBeatApi.LooksLikeImageBytes(bytes))
+                        {
+                            HowLongToBeatApi.CacheCoverBytes(path, bytes);
                         }
                     }
                 }
@@ -226,6 +297,7 @@ namespace HowLongToBeat.Views
                     catch (OperationCanceledException)
                     {
                         Common.LogDebug("LoadCoverAsync: cancelled during file read");
+                        MarkCoverLoadFinished(path, false);
                         return;
                     }
                     catch (Exception ex)
@@ -244,6 +316,7 @@ namespace HowLongToBeat.Views
                     catch (OperationCanceledException)
                     {
                         Common.LogDebug("LoadCoverAsync: cancelled during relative file read");
+                        MarkCoverLoadFinished(path, false);
                         return;
                     }
                     catch (Exception ex)
@@ -256,6 +329,7 @@ namespace HowLongToBeat.Views
                 if (token.IsCancellationRequested)
                 {
                     Common.LogDebug("LoadCoverAsync: cancelled after load");
+                    MarkCoverLoadFinished(path, false);
                     return;
                 }
 
@@ -274,6 +348,8 @@ namespace HowLongToBeat.Views
                     {
                         await Dispatcher.InvokeAsync(new Action(() => img.Source = null));
                     }
+
+                    MarkCoverLoadFinished(path, false);
                     return;
                 }
 
@@ -307,6 +383,7 @@ namespace HowLongToBeat.Views
                 catch (OperationCanceledException)
                 {
                     Common.LogDebug("LoadCoverAsync: cancelled during bitmap creation");
+                    MarkCoverLoadFinished(path, false);
                     return;
                 }
                 catch (Exception ex)
@@ -318,6 +395,7 @@ namespace HowLongToBeat.Views
                 if (token.IsCancellationRequested)
                 {
                     Common.LogDebug("LoadCoverAsync: cancelled after bitmap creation");
+                    MarkCoverLoadFinished(path, false);
                     return;
                 }
 
@@ -328,6 +406,8 @@ namespace HowLongToBeat.Views
                     {
                         await Dispatcher.InvokeAsync(new Action(() => img.Source = null));
                     }
+
+                    MarkCoverLoadFinished(path, false);
                     return;
                 }
 
@@ -349,18 +429,28 @@ namespace HowLongToBeat.Views
                             }
 
                             Common.LogDebug("LoadCoverAsync: image applied to control");
+                            MarkCoverLoadFinished(path, true);
                         }
                         catch (Exception ex)
                         {
                             Common.LogError(ex, false, true, PluginDatabase.PluginName);
+                            MarkCoverLoadFinished(path, false);
                         }
                     }));
                 }
+                else
+                {
+                    MarkCoverLoadFinished(path, false);
+                }
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException)
+            {
+                MarkCoverLoadFinished(path, false);
+            }
             catch (Exception ex)
             {
                 Common.LogError(ex, false, true, PluginDatabase.PluginName);
+                MarkCoverLoadFinished(path, false);
             }
         }
 
@@ -1013,6 +1103,9 @@ namespace HowLongToBeat.Views
                     _coverLoadCts = null;
                 }
                 catch { }
+
+                _coverPathInFlight = string.Empty;
+                _coverPathApplied = string.Empty;
 
                 this.DataContextChanged -= OnDataContextChanged;
                 this.Unloaded -= HowLongToBeatView_Unloaded;
