@@ -275,7 +275,7 @@
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitHttpStatus">HowLongToBeat が HTTP エラー {0} を返しました。</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitNoResponse">HowLongToBeat から応答がありませんでした。接続を確認して、もう一度お試しください。</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitSessionCookies">HowLongToBeat のセッションクッキーがありません。プラグイン設定を開いて、再度ログインしてください。</sys:String>
-    <sys:String x:Key="LOCHowLongToBeatErrorClientChallenge">HowLongToBeat blocked the request with a browser verification (Client Challenge). Try again in a moment, or open the plugin settings and log in again.</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatErrorClientChallenge">HowLongToBeat がブラウザー認証（Client Challenge）によってリクエストをブロックしました。しばらくしてから再試行するか、プラグインの設定を開いて再ログインしてください。</sys:String>
     <sys:String x:Key="LOCHowLongToBeatRefreshSessionCookies">HowLongToBeat セッションを更新中…</sys:String>
 
 
@@ -285,10 +285,10 @@
     <sys:String x:Key="LOCHltbQuickSearchDescription">HowLongToBeat データでゲームを検索</sys:String>
     <sys:String x:Key="LOCHltbQuickSearchByTTB">クリア時間で検索</sys:String>
 
-    <sys:String x:Key="LOCHltbQuickSearchInfo" xml:space="preserve">The plugin uses the functionality of the QuickSearch plugin.
-To use it, you must validate the &quot;howlongtobeat&quot; or &quot;hltb&quot; command.
+    <sys:String x:Key="LOCHltbQuickSearchInfo" xml:space="preserve">このプラグインは QuickSearch プラグインの機能を使用します。
+使用するには、&quot;howlongtobeat&quot; または &quot;hltb&quot; コマンドを確定する必要があります。
 
-Here is the list of commands:</sys:String>
+コマンドの一覧：</sys:String>
 
     <sys:String x:Key="LOCHltbQuickSearchCmd1" xml:space="preserve">指定したクリア時間のゲーム一覧を検索します。</sys:String>
 
