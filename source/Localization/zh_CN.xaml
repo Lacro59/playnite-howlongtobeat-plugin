@@ -68,7 +68,7 @@
     <sys:String x:Key="LOCHowLongToBeatIntegrationProgressBarShowTimeUser">显示用户的攻关历时时间</sys:String>
 
     <sys:String x:Key="LOCHltbUsedStartDateFromGameActivity">开始日期使用 GameActivity 插件中的首次游戏会话</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatAutoSetCurrentPlayTime">结束游戏后，将游玩时间自动更新至攻关历时</sys:String>
     <sys:String x:Key="LOCHowLongToBeatWithoutConfirmation">无需确认</sys:String>
     <sys:String x:Key="LOCHowLongToBeatEnableSuccessNotification">启用成功通知</sys:String>
@@ -87,6 +87,7 @@
     <sys:String x:Key="LOCHowLongToBeatIgnoreSyncRemoveTooltip">Remove from ignored list</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatAutoSetGameStatus">从 HowLongToBeat 导入用户数据时自动更新Playnite 中的游戏状态</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatAutoSetGameStatusFromHltbOptionsTitle">When syncing HowLongToBeat status to Playnite</sys:String>
     <sys:String x:Key="LOCHowLongToBeatAutoSetGameStatusToHltb">当更改 Playnite 中游戏状态时，自动更新 HowLongToBeat 的游戏状态</sys:String>
     <sys:String x:Key="LOCHowLongToBeatClearOtherListsShort">Clear others</sys:String>
     <sys:String x:Key="LOCHowLongToBeatClearOtherListsColumnHeader">Clear others</sys:String>
@@ -108,7 +109,7 @@
     <sys:String x:Key="LOCHowLongToBeatHltbStatusColumnHeader">HowLongToBeat status (target)</sys:String>
     <sys:String x:Key="LOCHowLongToBeatPlayniteDataColumnHeader">Playnite data sent</sys:String>
     <sys:String x:Key="LOCHowLongToBeatAutoSetGameStatusToHltbNotification">HowLongToBeat sync for {0}: status sent, playtime {1}, completion date {2}.</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatAutoData">下载数据</sys:String>
     <sys:String x:Key="LOCHltbDefaultDataProvider">Default data provider</sys:String>
     <sys:String x:Key="LOCHltbDataProviderHowLongToBeat">HowLongToBeat</sys:String>
@@ -119,9 +120,9 @@
     <sys:String x:Key="LOCHowLongToBeatUseMatchValue">使用百分比匹配</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatTimeOnlyHour">仅小时时间格式</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatIntegrationProgressBar">显示进度指示器</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatCurrentPlayTimeSetted">{0} 的当前游玩时间已设置。</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatInfoSetPlaytime" xml:space="preserve">如果攻关历时中有多个已定义的时间，插件将会选取最新“正在游玩”状态的时间。如果没有此状态的时间，则选取最新的时间。</sys:String>
@@ -178,7 +179,7 @@
 
     <sys:String x:Key="LOCHowLongToBeatCompletationStore">超前完成的游戏</sys:String>
     <sys:String x:Key="LOCHowLongToBeatCompletationProgress">超时完成的游戏</sys:String>
-    
+
     <sys:String x:Key="LOCHowLongToBeatUserData">用户数据</sys:String>
     <sys:String x:Key="LocHowLongToBeatPlayniteData">Playnite 数据</sys:String>
     <sys:String x:Key="LOCHowLongToBeatCompleted">已完成</sys:String>
@@ -225,7 +226,7 @@ This is not the same as the Replays list on your profile.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatTimeVs">多人对抗模式时间</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatStorefront">超前的</sys:String>
-    
+
     <sys:String x:Key="LOCHltbAvgTimeByGame">每次游戏平均时间</sys:String>
     <sys:String x:Key="LOCHltbAvgGameByMonth">每月平均游戏</sys:String>
     <sys:String x:Key="LOCHltbCountGameBeatenBeforeTime">在该时间前通关的游戏数量</sys:String>
@@ -273,6 +274,7 @@ This is not the same as the Replays list on your profile.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitHttpStatus">HowLongToBeat returned HTTP error {0}.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitNoResponse">No response was received from HowLongToBeat. Check your connection and try again.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitSessionCookies">HowLongToBeat session cookies are missing. Open the plugin settings and log in again.</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatErrorClientChallenge">HowLongToBeat blocked the request with a browser verification (Client Challenge). Try again in a moment, or open the plugin settings and log in again.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatRefreshSessionCookies">Refreshing HowLongToBeat session…</sys:String>
 
 
@@ -282,10 +284,10 @@ This is not the same as the Replays list on your profile.</sys:String>
     <sys:String x:Key="LOCHltbQuickSearchDescription">在攻关历时数据中搜索游戏</sys:String>
     <sys:String x:Key="LOCHltbQuickSearchByTTB">按通关所需时间搜索</sys:String>
 
-    <sys:String x:Key="LOCHltbQuickSearchInfo" xml:space="preserve">该插件使用 QuickSearch 插件的功能。
-要使用它，您必须使“howlongtobeat”或“hltb”命令生效。
+    <sys:String x:Key="LOCHltbQuickSearchInfo" xml:space="preserve">The plugin uses the functionality of the QuickSearch plugin.
+To use it, you must validate the &quot;howlongtobeat&quot; or &quot;hltb&quot; command.
 
-这里是命令列：</sys:String>
+Here is the list of commands:</sys:String>
 
     <sys:String x:Key="LOCHltbQuickSearchCmd1" xml:space="preserve">此命令搜索具有所指定的通关所需时间的游戏列。</sys:String>
 
