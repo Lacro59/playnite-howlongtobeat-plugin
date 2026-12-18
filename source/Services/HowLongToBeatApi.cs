@@ -2395,6 +2395,60 @@ namespace HowLongToBeat.Services
         }
 
         /// <summary>
+        /// POSTs profile submit payload via an offscreen WebView <c>fetch</c> (same-origin cookies after homepage challenge).
+        /// </summary>
+        /// <param name="serializedBody">JSON <see cref="EditData"/> payload.</param>
+        /// <param name="referer">Submit or edit referer URL.</param>
+        /// <returns>Raw response body, or <c>null</c> / <c>ERROR:…</c> on failure.</returns>
+        private async Task<string> PostSubmitViaWebViewAsync(string serializedBody, string referer)
+        {
+            List<HttpCookie> cookies = CookiesTools.GetStoredCookies() ?? new List<HttpCookie>();
+            string endpoint = "/api/submit";
+            string bodyJson = serializedBody ?? "{}";
+            string refererUrl = string.IsNullOrWhiteSpace(referer) ? UrlBase + "/submit" : referer;
+
+            string submitScript =
+                "(async function(){" +
+                "try{" +
+                "var headers={'Accept':'application/json','Content-Type':'application/json'," +
+                "'Origin':" + Serialization.ToJson(UrlBase) + "," +
+                "'Referer':" + Serialization.ToJson(refererUrl) + "};" +
+                "var r=await fetch(" + Serialization.ToJson(endpoint) + ",{method:'POST',credentials:'include',headers:headers,body:" + Serialization.ToJson(bodyJson) + "});" +
+                "return await r.text();" +
+                "}catch(e){return 'ERROR:'+e;}" +
+                "})()";
+
+            WebViewSettings webViewSettings = new WebViewSettings
+            {
+                JavaScriptEnabled = true,
+                UserAgent = Web.UserAgent
+            };
+
+            using (IWebView webView = API.Instance.WebViews.CreateOffscreenView(webViewSettings))
+            {
+                cookies.ForEach(x =>
+                {
+                    try
+                    {
+                        string domain = x.Domain != null && x.Domain.StartsWith(".") ? x.Domain.Substring(1) : x.Domain;
+                        webView.SetCookies("https://" + domain, x);
+                    }
+                    catch { }
+                });
+
+                webView.NavigateAndWait(UrlBase);
+                Common.LogDebug("ApiSubmitData: WebView POST navigated homepage for challenge");
+                await Task.Delay(500).ConfigureAwait(false);
+
+                JavaScriptEvaluationResult js = await webView.EvaluateScriptAsync(submitScript).ConfigureAwait(false);
+                string body = js != null && js.Success && js.Result != null ? js.Result.ToString() : null;
+                Common.LogDebug($"ApiSubmitData: WebView POST responseLen={body?.Length ?? 0} preview='{SafeStr(body)}'");
+                PersistHltbWebViewCookies(webView.GetCookies(), "submit WebView POST");
+                return body;
+            }
+        }
+
+        /// <summary>
         /// Shows a throttled error notification when HowLongToBeat returns a Client Challenge page.
         /// </summary>
         private void NotifyClientChallengeOnce()
@@ -4364,7 +4418,6 @@ namespace HowLongToBeat.Services
                         return false;
                     }
 
-
                     if (string.IsNullOrEmpty(response))
                     {
                         NotifySubmitError(game, BuildSubmitFailureDetail(statusCode, response));
@@ -4372,9 +4425,30 @@ namespace HowLongToBeat.Services
                         return false;
                     }
 
+                    if (LooksLikeClientChallenge(response) || !LooksLikeJson(response))
+                    {
+                        try { Logger.Warn($"ApiSubmitData: Client Challenge or non-JSON body for game {game.Id}; retrying POST via WebView"); } catch { }
+                        string webViewResponse = await PostSubmitViaWebViewAsync(payload, referer).ConfigureAwait(false);
+                        if (!string.IsNullOrEmpty(webViewResponse)
+                            && !webViewResponse.StartsWith("ERROR:", StringComparison.Ordinal)
+                            && LooksLikeJson(webViewResponse)
+                            && !LooksLikeClientChallenge(webViewResponse))
+                        {
+                            response = webViewResponse;
+                            try { Logger.Info($"ApiSubmitData: WebView POST ok for game {game.Id}"); } catch { }
+                        }
+                        else
+                        {
+                            try { Logger.Warn($"ApiSubmitData: still blocked by Client Challenge after WebView POST for game {game.Id}"); } catch { }
+                            NotifyClientChallengeOnce();
+                            NotifySubmitError(game, ResourceProvider.GetString("LOCHowLongToBeatErrorClientChallenge"), openSettings: true);
+                            return false;
+                        }
+                    }
+
                     try
                     {
-                        var success = false;
+                        bool success = false;
                         _ = Serialization.TryFromJson(response, out dynamic respObj);
                         if (respObj != null)
                         {
@@ -4398,8 +4472,9 @@ namespace HowLongToBeat.Services
                         }
                         else
                         {
-                            Common.LogDebug("ApiSubmitData: non-JSON response received; treating as success");
-                            success = true;
+                            NotifySubmitError(game, ResourceProvider.GetString("LOCHowLongToBeatErrorSubmitNoResponse"));
+                            Logger.Warn($"ApiSubmitData: could not parse JSON response for game {game.Id}");
+                            return false;
                         }
 
                         if (success)
@@ -4407,10 +4482,8 @@ namespace HowLongToBeat.Services
                             PluginDatabase.RefreshUserData(editData.GameId.ToString());
                             return true;
                         }
-                        else
-                        {
-                            return false;
-                        }
+
+                        return false;
                     }
                     catch (Exception ex)
                     {
