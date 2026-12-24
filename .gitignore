@@ -13,6 +13,7 @@
 .semgrep/
 .semgrepignore
 .graphifyignore
+.jscpd-baseline.json
 
 # Secrets locaux d'outillage (tokens API)
 .env
