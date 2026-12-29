@@ -2000,18 +2000,21 @@ namespace HowLongToBeat.Services
                         if (lookup.Status == HltbSubmissionLookupStatus.Failed)
                         {
                             Logger.Warn($"SetCurrentPlayTime: could not verify existing HLTB entry for {game.Name} (gameId={hltbDataUser.Id}, isChallenge={lookup.IsClientChallenge}); aborting submit to avoid duplicate entry");
-                            string detailKey = lookup.IsClientChallenge
-                                ? "LOCHowLongToBeatErrorClientChallenge"
-                                : "LOCHowLongToBeatErrorSubmitNoResponse";
-                            API.Instance.Notifications.Add(new NotificationMessage(
-                                $"{PluginName}-{game.Id}-SubmitLookupError-{Guid.NewGuid()}",
-                                PluginName + Environment.NewLine
-                                    + string.Format(ResourceProvider.GetString("LOCHowLongToBeatErrorSubmitFailed"), game.Name)
-                                    + Environment.NewLine
-                                    + ResourceProvider.GetString(detailKey),
-                                NotificationType.Error,
-                                lookup.IsClientChallenge ? (Action)(() => Plugin.OpenSettingsView()) : null
-                            ));
+                            if (lookup.IsClientChallenge)
+                            {
+                                HowLongToBeatApi.NotifyClientChallengeOnce();
+                            }
+                            else
+                            {
+                                API.Instance.Notifications.Add(new NotificationMessage(
+                                    $"{PluginName}-{game.Id}-SubmitLookupError",
+                                    PluginName + Environment.NewLine
+                                        + string.Format(ResourceProvider.GetString("LOCHowLongToBeatErrorSubmitFailed"), game.Name)
+                                        + Environment.NewLine
+                                        + ResourceProvider.GetString("LOCHowLongToBeatErrorSubmitNoResponse"),
+                                    NotificationType.Error
+                                ));
+                            }
                             return false;
                         }
                         else if (lookup.Status == HltbSubmissionLookupStatus.Found)
@@ -2023,7 +2026,11 @@ namespace HowLongToBeat.Services
                             }
 
                             submissionId = lookup.SubmissionId;
-                            editData = TaskHelpers.RunSyncWithTimeout(() => HowLongToBeatApi.GetEditData(gameHowLongToBeat.Name, submissionId), HowLongToBeatApi.SyncRequestTimeoutMs);
+                            editData = TaskHelpers.RunSyncWithTimeout(
+                                ct => HowLongToBeatApi.GetEditData(gameHowLongToBeat.Name, submissionId, ct),
+                                HowLongToBeatApi.SyncRequestTimeoutMs,
+                                System.Threading.CancellationToken.None,
+                                Logger);
                         }
                         else
                         {
@@ -2272,12 +2279,6 @@ namespace HowLongToBeat.Services
                     return false;
                 }
 
-                if (!HowLongToBeatApi.EditIdExist(userGameId))
-                {
-                    Logger.Warn($"UpdateOptionalTagsAsync: no HLTB edit entry for userGameId {userGameId} ({game.Name})");
-                    return false;
-                }
-
                 var db = _database;
                 if (db == null)
                 {
@@ -2302,6 +2303,34 @@ namespace HowLongToBeat.Services
                 if (UserHltbData == null)
                 {
                     LogVerbose($"User HLTB data is null, cannot update optional tags for {game.Name}");
+                    return false;
+                }
+
+                HltbSubmissionLookupResult lookup;
+                using (System.Threading.CancellationTokenSource lookupCts = new System.Threading.CancellationTokenSource(HowLongToBeatApi.SyncRequestTimeoutMs))
+                {
+                    lookup = await HowLongToBeatApi.ResolveExistingSubmissionIdAsync(hltbDataUser.Id, userGameId, lookupCts.Token).ConfigureAwait(false);
+                }
+                if (lookup.Status == HltbSubmissionLookupStatus.Failed)
+                {
+                    Logger.Warn($"UpdateOptionalTagsAsync: could not verify existing HLTB entry for {game.Name} (userGameId={userGameId}, isChallenge={lookup.IsClientChallenge})");
+                    if (lookup.IsClientChallenge)
+                    {
+                        HowLongToBeatApi.NotifyClientChallengeOnce();
+                    }
+
+                    return false;
+                }
+
+                if (lookup.Status == HltbSubmissionLookupStatus.NotFound)
+                {
+                    Logger.Warn($"UpdateOptionalTagsAsync: no HLTB edit entry for userGameId {userGameId} ({game.Name})");
+                    return false;
+                }
+
+                if (!lookup.SubmissionId.IsEqual(userGameId))
+                {
+                    Logger.Warn($"UpdateOptionalTagsAsync: submissionId mismatch for {game.Name} (requested={userGameId}, found={lookup.SubmissionId})");
                     return false;
                 }
 

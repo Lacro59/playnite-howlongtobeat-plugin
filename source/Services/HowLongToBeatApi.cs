@@ -500,6 +500,11 @@ namespace HowLongToBeat.Services
         /// </summary>
         public const int SyncRequestTimeoutMs = 60000;
 
+        /// <summary>
+        /// Timeout in milliseconds for the initial HTTP POST of the user games list before falling back to WebView.
+        /// </summary>
+        private const int UserGamesListHttpTimeoutMs = 15000;
+
         private const int RecentStatusWindow = 200;
 
         private DateTime SearchBackoffUntil = DateTime.MinValue;
@@ -511,6 +516,7 @@ namespace HowLongToBeat.Services
         private string CachedAuthEndpoint = null;
         private DateTime CachedAuthTokenExpiry = DateTime.MinValue;
         private readonly object AuthTokenSync = new object();
+        private readonly object _clientChallengeNotifySync = new object();
         private DateTime _lastClientChallengeNotifyUtc = DateTime.MinValue;
         private static readonly TimeSpan ClientChallengeNotifyCooldown = TimeSpan.FromMinutes(5);
 
@@ -2426,15 +2432,51 @@ namespace HowLongToBeat.Services
         }
 
         /// <summary>
+        /// Parses a WebView fetch wrapper result formatted as <c>HTTP:&lt;status&gt;:&lt;body&gt;</c>.
+        /// </summary>
+        /// <param name="raw">Raw string returned by the evaluated JavaScript wrapper.</param>
+        /// <returns>Tuple of response body and HTTP status code (<c>0</c> when unavailable).</returns>
+        private static (string body, int statusCode) ParseWebViewHttpResponse(string raw)
+        {
+            if (string.IsNullOrEmpty(raw) || raw.StartsWith("ERROR:", StringComparison.Ordinal))
+            {
+                return (raw, 0);
+            }
+
+            if (raw.StartsWith("HTTP:", StringComparison.Ordinal))
+            {
+                int sep = raw.IndexOf(':', 5);
+                if (sep > 5 && int.TryParse(raw.Substring(5, sep - 5), out int statusCode))
+                {
+                    return (raw.Substring(sep + 1), statusCode);
+                }
+            }
+
+            return (raw, 0);
+        }
+
+        /// <summary>
         /// POSTs a JSON payload via an offscreen WebView <c>fetch</c> (same-origin cookies after homepage challenge).
         /// </summary>
         /// <param name="endpoint">Relative API path (for example <c>/api/submit</c>).</param>
         /// <param name="serializedBody">JSON request payload.</param>
         /// <param name="referer">Referer URL sent with the request.</param>
         /// <param name="logContext">Prefix used for diagnostic log messages.</param>
-        /// <returns>Raw response body, or <c>null</c> / <c>ERROR:…</c> on failure.</returns>
-        private async Task<string> PostJsonViaWebViewAsync(string endpoint, string serializedBody, string referer, string logContext)
+        /// <param name="cancellationToken">Cancellation token bound to the caller timeout.</param>
+        /// <returns>Tuple containing the response body (or <c>null</c> / <c>ERROR:…</c>) and HTTP status code (<c>0</c> when unavailable).</returns>
+        private async Task<(string body, int statusCode)> PostJsonViaWebViewAsync(
+            string endpoint,
+            string serializedBody,
+            string referer,
+            string logContext,
+            CancellationToken cancellationToken = default(CancellationToken))
         {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                Common.LogDebug($"{logContext}: WebView POST skipped (canceled before start)");
+                return (string.Empty, 0);
+            }
+
             List<HttpCookie> cookies = CookiesTools.GetStoredCookies() ?? new List<HttpCookie>();
             string targetEndpoint = string.IsNullOrWhiteSpace(endpoint) ? "/" : endpoint;
             if (!targetEndpoint.StartsWith("/", StringComparison.Ordinal))
@@ -2452,7 +2494,7 @@ namespace HowLongToBeat.Services
                 "'Origin':" + Serialization.ToJson(UrlBase) + "," +
                 "'Referer':" + Serialization.ToJson(refererUrl) + "};" +
                 "var r=await fetch(" + Serialization.ToJson(targetEndpoint) + ",{method:'POST',credentials:'include',headers:headers,body:" + Serialization.ToJson(bodyJson) + "});" +
-                "return await r.text();" +
+                "return 'HTTP:'+r.status+':'+(await r.text());" +
                 "}catch(e){return 'ERROR:'+e;}" +
                 "})()";
 
@@ -2474,15 +2516,61 @@ namespace HowLongToBeat.Services
                     catch { }
                 });
 
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    Common.LogDebug($"{logContext}: WebView POST canceled before navigation");
+                    return (string.Empty, 0);
+                }
+
                 webView.NavigateAndWait(UrlBase);
                 Common.LogDebug($"{logContext}: WebView POST navigated homepage endpoint='{targetEndpoint}'");
-                await Task.Delay(500).ConfigureAwait(false);
 
-                JavaScriptEvaluationResult js = await webView.EvaluateScriptAsync(fetchScript).ConfigureAwait(false);
-                string body = js != null && js.Success && js.Result != null ? js.Result.ToString() : null;
-                Common.LogDebug($"{logContext}: WebView POST responseLen={body?.Length ?? 0} preview='{SafeStr(body)}'");
-                PersistHltbWebViewCookies(webView.GetCookies(), $"{logContext} WebView POST");
-                return body;
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    Common.LogDebug($"{logContext}: WebView POST canceled after navigation");
+                    return (string.Empty, 0);
+                }
+
+                try
+                {
+                    await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    Common.LogDebug($"{logContext}: WebView POST canceled during post-navigation wait");
+                    return (string.Empty, 0);
+                }
+
+                JavaScriptEvaluationResult js;
+                using (CancellationTokenSource waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    Task<JavaScriptEvaluationResult> evalTask = webView.EvaluateScriptAsync(fetchScript);
+                    Task delayCancel = Task.Delay(Timeout.Infinite, waitCts.Token);
+                    Task completed = await Task.WhenAny(evalTask, delayCancel).ConfigureAwait(false);
+                    waitCts.Cancel();
+                    if (completed != evalTask)
+                    {
+                        _ = evalTask.ContinueWith(
+                            t => { var _ = t.Exception; },
+                            CancellationToken.None,
+                            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default);
+                        Common.LogDebug($"{logContext}: WebView POST canceled while waiting for script evaluation");
+                        return (string.Empty, 0);
+                    }
+
+                    js = await evalTask.ConfigureAwait(false);
+                }
+
+                string raw = js != null && js.Success && js.Result != null ? js.Result.ToString() : null;
+                (string body, int statusCode) = ParseWebViewHttpResponse(raw);
+                Common.LogDebug($"{logContext}: WebView POST status={statusCode} responseLen={body?.Length ?? 0} preview='{SafeStr(body)}'");
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    PersistHltbWebViewCookies(webView.GetCookies(), $"{logContext} WebView POST");
+                }
+
+                return (body, statusCode);
             }
         }
 
@@ -2491,27 +2579,32 @@ namespace HowLongToBeat.Services
         /// </summary>
         /// <param name="serializedBody">JSON <see cref="EditData"/> payload.</param>
         /// <param name="referer">Submit or edit referer URL.</param>
-        /// <returns>Raw response body, or <c>null</c> / <c>ERROR:…</c> on failure.</returns>
-        private Task<string> PostSubmitViaWebViewAsync(string serializedBody, string referer)
+        /// <param name="cancellationToken">Cancellation token bound to the caller timeout.</param>
+        /// <returns>Tuple containing the response body (or <c>null</c> / <c>ERROR:…</c>) and HTTP status code (<c>0</c> when unavailable).</returns>
+        private Task<(string body, int statusCode)> PostSubmitViaWebViewAsync(string serializedBody, string referer, CancellationToken cancellationToken = default(CancellationToken))
         {
             string refererUrl = string.IsNullOrWhiteSpace(referer) ? UrlBase + "/submit" : referer;
-            return PostJsonViaWebViewAsync("/api/submit", serializedBody, refererUrl, "ApiSubmitData");
+            return PostJsonViaWebViewAsync("/api/submit", serializedBody, refererUrl, "ApiSubmitData", cancellationToken);
         }
 
         /// <summary>
         /// Shows a throttled error notification when HowLongToBeat returns a Client Challenge page.
         /// </summary>
-        private void NotifyClientChallengeOnce()
+        internal void NotifyClientChallengeOnce()
         {
             try
             {
                 DateTime now = DateTime.UtcNow;
-                if (now - _lastClientChallengeNotifyUtc < ClientChallengeNotifyCooldown)
+                lock (_clientChallengeNotifySync)
                 {
-                    return;
+                    if (now - _lastClientChallengeNotifyUtc < ClientChallengeNotifyCooldown)
+                    {
+                        return;
+                    }
+
+                    _lastClientChallengeNotifyUtc = now;
                 }
 
-                _lastClientChallengeNotifyUtc = now;
                 API.Instance.Notifications.Add(new NotificationMessage(
                     $"{PluginDatabase.PluginName}-ClientChallenge",
                     PluginDatabase.PluginName + Environment.NewLine + ResourceProvider.GetString("LOCHowLongToBeatErrorClientChallenge"),
@@ -3994,11 +4087,20 @@ namespace HowLongToBeat.Services
         /// <summary>
         /// Retrieves the list of games for the current user, falling back to an offscreen WebView POST on Client Challenge.
         /// </summary>
+        /// <param name="cancellationToken">Cancellation token bound to the caller timeout.</param>
+        /// <param name="onClientChallenge">Optional callback invoked as soon as a Client Challenge is detected.</param>
         /// <returns>Tuple containing the parsed <see cref="UserGamesList"/> (or <c>null</c>) and whether failure was due to a Client Challenge.</returns>
-        private async Task<(UserGamesList list, bool isClientChallenge)> GetUserGamesListWithStatusAsync()
+        private async Task<(UserGamesList list, bool isClientChallenge)> GetUserGamesListWithStatusAsync(
+            CancellationToken cancellationToken = default(CancellationToken),
+            Action onClientChallenge = null)
         {
             try
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return (null, false);
+                }
+
                 int effectiveUserId = UserId != 0 ? UserId : (PluginDatabase?.UserHltbData?.UserId ?? 0);
                 if (effectiveUserId <= 0)
                 {
@@ -4018,28 +4120,70 @@ namespace HowLongToBeat.Services
 
                 string url = string.Format(UrlUserGamesList, effectiveUserId);
                 Common.LogDebug($"GetUserGamesList: POST {url} userId={effectiveUserId}");
-                (string json, int statusCode) = await PostJson(url, payload, cookies, headers).ConfigureAwait(false);
+
+                string json;
+                int statusCode;
+                bool httpTimedOut = false;
+                using (CancellationTokenSource httpCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    httpCts.CancelAfter(UserGamesListHttpTimeoutMs);
+                    (json, statusCode) = await PostJson(url, payload, cookies, headers, httpCts.Token).ConfigureAwait(false);
+                    httpTimedOut = httpCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested;
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    Logger.Warn($"GetUserGamesList: canceled before completion for userId={effectiveUserId}");
+                    return (null, false);
+                }
 
                 bool isChallenge = LooksLikeClientChallenge(json);
-                bool needsWebViewFallback = string.IsNullOrEmpty(json) || isChallenge || !LooksLikeJson(json);
+                if (isChallenge)
+                {
+                    onClientChallenge?.Invoke();
+                }
+
+                bool needsWebViewFallback = httpTimedOut || string.IsNullOrEmpty(json) || isChallenge || !LooksLikeJson(json);
 
                 if (needsWebViewFallback)
                 {
-                    Logger.Warn($"GetUserGamesList: Client Challenge or non-JSON response (status={statusCode}, responseLen={json?.Length ?? 0}); retrying POST via WebView");
+                    if (httpTimedOut)
+                    {
+                        Logger.Warn($"GetUserGamesList: HTTP POST timed out after {UserGamesListHttpTimeoutMs}ms (userId={effectiveUserId}); retrying POST via WebView");
+                    }
+                    else
+                    {
+                        Logger.Warn($"GetUserGamesList: Client Challenge or non-JSON response (status={statusCode}, responseLen={json?.Length ?? 0}); retrying POST via WebView");
+                    }
+
                     string endpoint = $"/api/user/{effectiveUserId}/games/list";
-                    string webViewJson = await PostJsonViaWebViewAsync(endpoint, payload, referer, "GetUserGamesList").ConfigureAwait(false);
-                    if (!string.IsNullOrEmpty(webViewJson)
+                    (string webViewJson, int webViewStatus) = await PostJsonViaWebViewAsync(endpoint, payload, referer, "GetUserGamesList", cancellationToken).ConfigureAwait(false);
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        Logger.Warn($"GetUserGamesList: canceled during WebView POST for userId={effectiveUserId}");
+                        return (null, isChallenge);
+                    }
+
+                    bool webViewHttpOk = webViewStatus >= 200 && webViewStatus < 300;
+                    if (webViewHttpOk
+                        && !string.IsNullOrEmpty(webViewJson)
                         && !webViewJson.StartsWith("ERROR:", StringComparison.Ordinal)
                         && LooksLikeJson(webViewJson)
                         && !LooksLikeClientChallenge(webViewJson))
                     {
                         json = webViewJson;
-                        Logger.Info($"GetUserGamesList: WebView POST ok userId={effectiveUserId}");
+                        Logger.Info($"GetUserGamesList: WebView POST ok userId={effectiveUserId} status={webViewStatus}");
                     }
                     else
                     {
-                        bool stillChallenge = isChallenge || LooksLikeClientChallenge(webViewJson);
-                        Logger.Warn($"GetUserGamesList: WebView POST failed or still blocked (isChallenge={stillChallenge}, responseLen={webViewJson?.Length ?? 0})");
+                        bool webViewExplicitHttpFailure = webViewStatus > 0 && !webViewHttpOk && !LooksLikeClientChallenge(webViewJson);
+                        bool stillChallenge = !webViewExplicitHttpFailure && (isChallenge || LooksLikeClientChallenge(webViewJson));
+                        if (stillChallenge)
+                        {
+                            onClientChallenge?.Invoke();
+                        }
+
+                        Logger.Warn($"GetUserGamesList: WebView POST failed or still blocked (status={webViewStatus}, isChallenge={stillChallenge}, responseLen={webViewJson?.Length ?? 0})");
                         if (stillChallenge)
                         {
                             NotifyClientChallengeOnce();
@@ -4069,6 +4213,11 @@ namespace HowLongToBeat.Services
                 Common.LogDebug($"GetUserGamesList: ok userId={effectiveUserId} count={userGamesList.Data.GamesList.Count}");
                 return (userGamesList, false);
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                Logger.Warn("GetUserGamesList: canceled");
+                return (null, false);
+            }
             catch (Exception ex)
             {
                 Common.LogError(ex, false, true, PluginDatabase.PluginName);
@@ -4079,10 +4228,11 @@ namespace HowLongToBeat.Services
         /// <summary>
         /// Retrieves the list of games for the current user.
         /// </summary>
+        /// <param name="cancellationToken">Cancellation token bound to the caller timeout.</param>
         /// <returns>Returns a <see cref="UserGamesList"/> object.</returns>
-        private async Task<UserGamesList> GetUserGamesList()
+        private async Task<UserGamesList> GetUserGamesList(CancellationToken cancellationToken = default(CancellationToken))
         {
-            (UserGamesList list, _) = await GetUserGamesListWithStatusAsync().ConfigureAwait(false);
+            (UserGamesList list, _) = await GetUserGamesListWithStatusAsync(cancellationToken).ConfigureAwait(false);
             return list;
         }
 
@@ -4175,28 +4325,43 @@ namespace HowLongToBeat.Services
         /// </summary>
         /// <param name="gameName">The name of the game.</param>
         /// <param name="userGameId">The user game ID.</param>
+        /// <param name="cancellationToken">Cancellation token bound to the caller timeout.</param>
         /// <returns>Returns an <see cref="EditData"/> object, or <c>null</c> when unavailable.</returns>
-        public async Task<EditData> GetEditData(string gameName, string userGameId)
+        public async Task<EditData> GetEditData(string gameName, string userGameId, CancellationToken cancellationToken = default(CancellationToken))
         {
             Logger.Info($"GetEditData({gameName}, {userGameId})");
             string editUrl = string.Format(UrlPostDataEdit, userGameId);
 
-            for (int attempt = 0; attempt < 2; attempt++)
+            using (CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
-                try
-                {
-                    List<HttpCookie> cookies = CookiesTools.GetStoredCookies();
-                    string response = await Web.DownloadStringData(editUrl, cookies).ConfigureAwait(false);
-                    bool usedWebView = false;
-                    bool wasChallenge = false;
+                linkedCts.CancelAfter(SyncRequestTimeoutMs);
 
-                    if (string.IsNullOrEmpty(response) || LooksLikeClientChallenge(response) || !response.Contains("__NEXT_DATA__"))
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    if (linkedCts.IsCancellationRequested)
                     {
-                        bool isChallenge = LooksLikeClientChallenge(response);
-                        wasChallenge = isChallenge;
-                        Logger.Warn($"GetEditData({gameName}, {userGameId}): Client Challenge or missing __NEXT_DATA__ (attempt={attempt + 1}, isChallenge={isChallenge}, responseLen={response?.Length ?? 0}); trying WebView fallback");
-                        using (CancellationTokenSource wvCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(SyncRequestTimeoutMs)))
+                        Logger.Warn($"GetEditData({gameName}, {userGameId}): canceled or timed out before attempt={attempt + 1}");
+                        return null;
+                    }
+
+                    try
+                    {
+                        List<HttpCookie> cookies = CookiesTools.GetStoredCookies();
+                        string response = await Web.DownloadStringData(editUrl, cookies).ConfigureAwait(false);
+                        if (linkedCts.IsCancellationRequested)
                         {
+                            Logger.Warn($"GetEditData({gameName}, {userGameId}): canceled or timed out after HTTP fetch (attempt={attempt + 1})");
+                            return null;
+                        }
+
+                        bool usedWebView = false;
+                        bool wasChallenge = false;
+
+                        if (string.IsNullOrEmpty(response) || LooksLikeClientChallenge(response) || !response.Contains("__NEXT_DATA__"))
+                        {
+                            bool isChallenge = LooksLikeClientChallenge(response);
+                            wasChallenge = isChallenge;
+                            Logger.Warn($"GetEditData({gameName}, {userGameId}): Client Challenge or missing __NEXT_DATA__ (attempt={attempt + 1}, isChallenge={isChallenge}, responseLen={response?.Length ?? 0}); trying WebView fallback");
                             Tuple<string, List<HttpCookie>> wv = await Web.DownloadSourceDataWebView(
                                 editUrl,
                                 cookies,
@@ -4205,7 +4370,13 @@ namespace HowLongToBeat.Services
                                 false,
                                 true,
                                 null,
-                                wvCts.Token).ConfigureAwait(false);
+                                linkedCts.Token).ConfigureAwait(false);
+                            if (linkedCts.IsCancellationRequested)
+                            {
+                                Logger.Warn($"GetEditData({gameName}, {userGameId}): canceled or timed out during WebView fallback (attempt={attempt + 1})");
+                                return null;
+                            }
+
                             if (wv?.Item2 != null && wv.Item2.Count > 0)
                             {
                                 PersistHltbWebViewCookies(wv.Item2, "GetEditData WebView");
@@ -4215,52 +4386,58 @@ namespace HowLongToBeat.Services
                             usedWebView = true;
                             Common.LogDebug($"GetEditData({gameName}, {userGameId}): WebView responseLen={response.Length}");
                         }
-                    }
 
-                    if (string.IsNullOrEmpty(response) || !response.Contains("__NEXT_DATA__"))
-                    {
-                        if (wasChallenge || LooksLikeClientChallenge(response))
+                        if (string.IsNullOrEmpty(response) || !response.Contains("__NEXT_DATA__"))
                         {
-                            Logger.Warn($"GetEditData({gameName}, {userGameId}): still blocked by Client Challenge after WebView fallback");
-                            NotifyClientChallengeOnce();
-                        }
-                        else
-                        {
-                            Logger.Warn($"No EditData for {gameName} - {userGameId}");
+                            if (wasChallenge || LooksLikeClientChallenge(response))
+                            {
+                                Logger.Warn($"GetEditData({gameName}, {userGameId}): still blocked by Client Challenge after WebView fallback");
+                                NotifyClientChallengeOnce();
+                            }
+                            else
+                            {
+                                Logger.Warn($"No EditData for {gameName} - {userGameId}");
+                            }
+
+                            return null;
                         }
 
+                        if (usedWebView)
+                        {
+                            Logger.Info($"GetEditData({gameName}, {userGameId}): WebView fallback ok");
+                        }
+
+                        string jsonData = UtilityTools.GetJsonInString(response, @"<script[ ]?id=""__NEXT_DATA__""[ ]?type=""application/json"">");
+                        _ = Serialization.TryFromJson(jsonData, out NEXT_DATA next_data, out Exception parseEx);
+                        if (parseEx != null)
+                        {
+                            Common.LogError(parseEx, false, false, PluginDatabase.PluginName);
+                        }
+
+                        if (next_data?.Props?.PageProps?.EditData?.UserId != null)
+                        {
+                            return next_data.Props.PageProps.EditData;
+                        }
+
+                        Logger.Warn($"GetEditData({gameName}, {userGameId}): __NEXT_DATA__ present but EditData.UserId is missing (attempt={attempt + 1})");
                         return null;
                     }
-
-                    if (usedWebView)
+                    catch (OperationCanceledException) when (linkedCts.IsCancellationRequested)
                     {
-                        Logger.Info($"GetEditData({gameName}, {userGameId}): WebView fallback ok");
+                        Logger.Warn($"GetEditData({gameName}, {userGameId}): canceled or timed out (attempt={attempt + 1})");
+                        return null;
                     }
-
-                    string jsonData = UtilityTools.GetJsonInString(response, @"<script[ ]?id=""__NEXT_DATA__""[ ]?type=""application/json"">");
-                    _ = Serialization.TryFromJson(jsonData, out NEXT_DATA next_data, out Exception parseEx);
-                    if (parseEx != null)
+                    catch (Exception ex)
                     {
-                        Common.LogError(parseEx, false, false, PluginDatabase.PluginName);
-                    }
+                        if (attempt == 0 && !linkedCts.IsCancellationRequested)
+                        {
+                            Logger.Warn($"GetEditData({gameName}, {userGameId}): retrying once after error: {ex.Message}");
+                            continue;
+                        }
 
-                    if (next_data?.Props?.PageProps?.EditData?.UserId != null)
-                    {
-                        return next_data.Props.PageProps.EditData;
+                        Common.LogError(ex, false, true, PluginDatabase.PluginName);
+                        return null;
                     }
-
-                    throw new Exception($"No EditData find for {gameName} - {userGameId}");
-                }
-                catch (Exception ex)
-                {
-                    if (attempt == 0)
-                    {
-                        Logger.Warn($"GetEditData({gameName}, {userGameId}): retrying once after error: {ex.Message}");
-                        continue;
-                    }
-
-                    Common.LogError(ex, false, true, PluginDatabase.PluginName);
-                    return null;
                 }
             }
 
@@ -4373,12 +4550,22 @@ namespace HowLongToBeat.Services
         /// </summary>
         /// <param name="gameId">HowLongToBeat game ID.</param>
         /// <param name="preferredUserGameId">Optional locally cached user submission ID to check first.</param>
+        /// <param name="cancellationToken">Cancellation token bound to the caller timeout.</param>
         /// <returns>A tri-state <see cref="HltbSubmissionLookupResult"/>.</returns>
-        public async Task<HltbSubmissionLookupResult> ResolveExistingSubmissionIdAsync(string gameId, string preferredUserGameId = null)
+        public Task<HltbSubmissionLookupResult> ResolveExistingSubmissionIdAsync(string gameId, string preferredUserGameId = null, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            return ResolveExistingSubmissionIdCoreAsync(gameId, preferredUserGameId, null, cancellationToken);
+        }
+
+        private async Task<HltbSubmissionLookupResult> ResolveExistingSubmissionIdCoreAsync(
+            string gameId,
+            string preferredUserGameId,
+            Action onClientChallenge,
+            CancellationToken cancellationToken)
         {
             try
             {
-                (UserGamesList ug, bool isClientChallenge) = await GetUserGamesListWithStatusAsync().ConfigureAwait(false);
+                (UserGamesList ug, bool isClientChallenge) = await GetUserGamesListWithStatusAsync(cancellationToken, onClientChallenge).ConfigureAwait(false);
                 if (ug?.Data?.GamesList == null)
                 {
                     return new HltbSubmissionLookupResult
@@ -4419,6 +4606,14 @@ namespace HowLongToBeat.Services
                     Status = HltbSubmissionLookupStatus.NotFound
                 };
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                Logger.Warn($"ResolveExistingSubmissionId({gameId}): canceled");
+                return new HltbSubmissionLookupResult
+                {
+                    Status = HltbSubmissionLookupStatus.Failed
+                };
+            }
             catch (Exception ex)
             {
                 Common.LogError(ex, false, true, PluginDatabase.PluginName);
@@ -4437,28 +4632,28 @@ namespace HowLongToBeat.Services
         /// <returns>A tri-state <see cref="HltbSubmissionLookupResult"/>.</returns>
         public HltbSubmissionLookupResult ResolveExistingSubmissionId(string gameId, string preferredUserGameId = null)
         {
-            try
+            int sawClientChallenge = 0;
+            if (!TaskHelpers.TryRunSyncWithTimeout(
+                ct => ResolveExistingSubmissionIdCoreAsync(
+                    gameId,
+                    preferredUserGameId,
+                    () => Interlocked.Exchange(ref sawClientChallenge, 1),
+                    ct),
+                out HltbSubmissionLookupResult result,
+                SyncRequestTimeoutMs,
+                CancellationToken.None,
+                Logger) || result == null)
             {
-                var task = Task.Run(() => ResolveExistingSubmissionIdAsync(gameId, preferredUserGameId));
-                if (!task.Wait(SyncRequestTimeoutMs))
-                {
-                    Logger.Warn($"ResolveExistingSubmissionId({gameId}) timed out after {SyncRequestTimeoutMs}ms");
-                    return new HltbSubmissionLookupResult
-                    {
-                        Status = HltbSubmissionLookupStatus.Failed
-                    };
-                }
-
-                return task.Result;
-            }
-            catch (Exception ex)
-            {
-                Common.LogError(ex, false, true, PluginDatabase.PluginName);
+                bool isChallenge = Volatile.Read(ref sawClientChallenge) == 1;
+                Logger.Warn($"ResolveExistingSubmissionId({gameId}) timed out or failed after {SyncRequestTimeoutMs}ms (isChallenge={isChallenge})");
                 return new HltbSubmissionLookupResult
                 {
-                    Status = HltbSubmissionLookupStatus.Failed
+                    Status = HltbSubmissionLookupStatus.Failed,
+                    IsClientChallenge = isChallenge
                 };
             }
+
+            return result;
         }
 
         /// <summary>
@@ -4693,20 +4888,34 @@ namespace HowLongToBeat.Services
                     if (LooksLikeClientChallenge(response) || !LooksLikeJson(response))
                     {
                         try { Logger.Warn($"ApiSubmitData: Client Challenge or non-JSON body for game {game.Id}; retrying POST via WebView"); } catch { }
-                        string webViewResponse = await PostSubmitViaWebViewAsync(payload, referer).ConfigureAwait(false);
-                        if (!string.IsNullOrEmpty(webViewResponse)
+                        (string webViewResponse, int webViewStatus) = await PostSubmitViaWebViewAsync(payload, referer).ConfigureAwait(false);
+                        bool webViewHttpOk = webViewStatus >= 200 && webViewStatus < 300;
+                        if (webViewHttpOk
+                            && !string.IsNullOrEmpty(webViewResponse)
                             && !webViewResponse.StartsWith("ERROR:", StringComparison.Ordinal)
                             && LooksLikeJson(webViewResponse)
                             && !LooksLikeClientChallenge(webViewResponse))
                         {
                             response = webViewResponse;
-                            try { Logger.Info($"ApiSubmitData: WebView POST ok for game {game.Id}"); } catch { }
+                            try { Logger.Info($"ApiSubmitData: WebView POST ok for game {game.Id} status={webViewStatus}"); } catch { }
+                        }
+                        else if (webViewStatus > 0 && !webViewHttpOk && !LooksLikeClientChallenge(webViewResponse))
+                        {
+                            bool openSettings = webViewStatus == 401 || webViewStatus == 403;
+                            NotifySubmitError(game, BuildSubmitFailureDetail(webViewStatus, webViewResponse), openSettings);
+                            Logger.Warn($"ApiSubmitData: WebView POST failed for game {game.Id}: HTTP {webViewStatus}");
+                            return false;
+                        }
+                        else if (LooksLikeClientChallenge(response) || LooksLikeClientChallenge(webViewResponse))
+                        {
+                            try { Logger.Warn($"ApiSubmitData: still blocked by Client Challenge after WebView POST for game {game.Id} (status={webViewStatus})"); } catch { }
+                            NotifyClientChallengeOnce();
+                            return false;
                         }
                         else
                         {
-                            try { Logger.Warn($"ApiSubmitData: still blocked by Client Challenge after WebView POST for game {game.Id}"); } catch { }
-                            NotifyClientChallengeOnce();
-                            NotifySubmitError(game, ResourceProvider.GetString("LOCHowLongToBeatErrorClientChallenge"), openSettings: true);
+                            NotifySubmitError(game, BuildSubmitFailureDetail(webViewStatus, webViewResponse));
+                            Logger.Warn($"ApiSubmitData: WebView POST returned non-JSON or error for game {game.Id} (status={webViewStatus}, responseLen={webViewResponse?.Length ?? 0})");
                             return false;
                         }
                     }
@@ -4928,6 +5137,10 @@ namespace HowLongToBeat.Services
                         try { client.Dispose(); } catch { }
                     }
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return (string.Empty, 0);
             }
             catch (Exception ex)
             {
