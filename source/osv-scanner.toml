@@ -1,0 +1,7 @@
+[[IgnoredVulns]]
+id = "GHSA-r5w3-c3gf-w53h"
+reason = "Aligned with Playnite 10 host runtime assembly (YamlDotNet 5.4.0, AssemblyVersion 5.0.0.0, Private=False, not bundled in plugin output); major bump risks runtime load incompatibility with Playnite host."
+
+[[IgnoredVulns]]
+id = "GHSA-pgww-w46g-26qg"
+reason = "Aligned with Playnite 10 host runtime assembly (AngleSharp 0.9.9, AssemblyVersion 0.9.9.0, Private=False, not bundled in plugin output); no direct usage in HowLongToBeat (used only in shared CommonPluginsStores)."
