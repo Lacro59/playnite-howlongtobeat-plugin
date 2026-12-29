@@ -1992,35 +1992,47 @@ namespace HowLongToBeat.Services
                         #region Get current data from HowLongToBeat
 
                         TitleList HltbData = GetUserHltbDataCurrent(hltbDataUser.Id, gameHowLongToBeat.UserGameId);
+                        string preferredUserGameId = HltbData?.UserGameId ?? gameHowLongToBeat.UserGameId;
                         EditData editData = new EditData();
                         string submissionId = "0";
 
-                        if (HltbData != null && HowLongToBeatApi.EditIdExist(HltbData.UserGameId))
+                        HltbSubmissionLookupResult lookup = HowLongToBeatApi.ResolveExistingSubmissionId(hltbDataUser.Id.ToString(), preferredUserGameId);
+                        if (lookup.Status == HltbSubmissionLookupStatus.Failed)
                         {
-                            submissionId = HltbData.UserGameId;
-                            editData = TaskHelpers.RunSyncWithTimeout(() => HowLongToBeatApi.GetEditData(gameHowLongToBeat.Name, submissionId), 15000);
+                            Logger.Warn($"SetCurrentPlayTime: could not verify existing HLTB entry for {game.Name} (gameId={hltbDataUser.Id}, isChallenge={lookup.IsClientChallenge}); aborting submit to avoid duplicate entry");
+                            string detailKey = lookup.IsClientChallenge
+                                ? "LOCHowLongToBeatErrorClientChallenge"
+                                : "LOCHowLongToBeatErrorSubmitNoResponse";
+                            API.Instance.Notifications.Add(new NotificationMessage(
+                                $"{PluginName}-{game.Id}-SubmitLookupError-{Guid.NewGuid()}",
+                                PluginName + Environment.NewLine
+                                    + string.Format(ResourceProvider.GetString("LOCHowLongToBeatErrorSubmitFailed"), game.Name)
+                                    + Environment.NewLine
+                                    + ResourceProvider.GetString(detailKey),
+                                NotificationType.Error,
+                                lookup.IsClientChallenge ? (Action)(() => Plugin.OpenSettingsView()) : null
+                            ));
+                            return false;
+                        }
+                        else if (lookup.Status == HltbSubmissionLookupStatus.Found)
+                        {
+                            if (lookup.SubmissionId.IsNullOrEmpty() || !int.TryParse(lookup.SubmissionId, out int parsedSubmissionId) || parsedSubmissionId <= 0)
+                            {
+                                Logger.Warn($"SetCurrentPlayTime: invalid submissionId='{lookup.SubmissionId}' returned for {game.Name} (gameId={hltbDataUser.Id}); aborting submit to avoid duplicate entry");
+                                return false;
+                            }
+
+                            submissionId = lookup.SubmissionId;
+                            editData = TaskHelpers.RunSyncWithTimeout(() => HowLongToBeatApi.GetEditData(gameHowLongToBeat.Name, submissionId), HowLongToBeatApi.SyncRequestTimeoutMs);
                         }
                         else
                         {
-                            // Find existing in website
-                            if (hltbDataUser != null)
-                            {
-                                string tmpEditId = HowLongToBeatApi.FindIdExisting(hltbDataUser.Id.ToString());
-                                if (!tmpEditId.IsNullOrEmpty())
-                                {
-                                    submissionId = tmpEditId;
-                                    editData = TaskHelpers.RunSyncWithTimeout(() => HowLongToBeatApi.GetEditData(gameHowLongToBeat.Name, submissionId), 15000);
-                                }
-                                else
-                                {
-                                    LogVerbose($"No existing data in website find for {game.Name}");
-                                }
-                            }
+                            LogVerbose($"No existing data in website find for {game.Name}");
                         }
 
                         if (editData == null)
                         {
-                            Logger.Warn($"No editData for {game.Name}");
+                            Logger.Warn($"SetCurrentPlayTime: no editData for {game.Name} (submissionId={submissionId}); aborting submit");
                             return false;
                         }
 
@@ -2193,7 +2205,7 @@ namespace HowLongToBeat.Services
 
                         #endregion
 
-                        return TaskHelpers.RunSyncWithTimeout(() => HowLongToBeatApi.ApiSubmitData(game, editData), 15000);
+                        return TaskHelpers.RunSyncWithTimeout(() => HowLongToBeatApi.ApiSubmitData(game, editData), HowLongToBeatApi.SyncRequestTimeoutMs);
                     }
                 }
                 else

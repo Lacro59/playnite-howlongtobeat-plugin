@@ -27,6 +27,34 @@ using CommonPluginsShared.Utilities;
 
 namespace HowLongToBeat.Services
 {
+    /// <summary>
+    /// Outcome of looking up an existing user submission on HowLongToBeat.
+    /// </summary>
+    public enum HltbSubmissionLookupStatus
+    {
+        /// <summary>An existing submission entry was found on the user's HLTB profile.</summary>
+        Found,
+        /// <summary>The user's HLTB list was fetched successfully, and no matching entry exists.</summary>
+        NotFound,
+        /// <summary>The user's HLTB list could not be fetched or parsed; submission must abort to avoid duplicates.</summary>
+        Failed
+    }
+
+    /// <summary>
+    /// Tri-state result for resolving an existing HowLongToBeat submission ID.
+    /// </summary>
+    public sealed class HltbSubmissionLookupResult
+    {
+        /// <summary>Lookup outcome status.</summary>
+        public HltbSubmissionLookupStatus Status { get; set; }
+
+        /// <summary>Existing submission ID when <see cref="Status"/> is <see cref="HltbSubmissionLookupStatus.Found"/>.</summary>
+        public string SubmissionId { get; set; }
+
+        /// <summary>Indicates whether the lookup failed because of an anti-bot Client Challenge.</summary>
+        public bool IsClientChallenge { get; set; }
+    }
+
     public partial class HowLongToBeatApi : ObservableObject, IDisposable
     {
         private static ILogger Logger => LogManager.GetLogger();
@@ -467,6 +495,11 @@ namespace HowLongToBeat.Services
         private const int RecentSamplesWindow = 200;
 
         private readonly ConcurrentQueue<int> RecentSearchStatusCodes = new ConcurrentQueue<int>();
+        /// <summary>
+        /// Timeout in milliseconds used by synchronous wrappers for operations that may fall back to WebView.
+        /// </summary>
+        public const int SyncRequestTimeoutMs = 60000;
+
         private const int RecentStatusWindow = 200;
 
         private DateTime SearchBackoffUntil = DateTime.MinValue;
@@ -544,8 +577,6 @@ namespace HowLongToBeat.Services
         /// The user ID of the currently logged-in user.
         /// </summary>
         public int UserId { get; set; } = 0;
-
-        private bool IsFirst = true;
 
 
         /// <summary>
@@ -2395,25 +2426,32 @@ namespace HowLongToBeat.Services
         }
 
         /// <summary>
-        /// POSTs profile submit payload via an offscreen WebView <c>fetch</c> (same-origin cookies after homepage challenge).
+        /// POSTs a JSON payload via an offscreen WebView <c>fetch</c> (same-origin cookies after homepage challenge).
         /// </summary>
-        /// <param name="serializedBody">JSON <see cref="EditData"/> payload.</param>
-        /// <param name="referer">Submit or edit referer URL.</param>
+        /// <param name="endpoint">Relative API path (for example <c>/api/submit</c>).</param>
+        /// <param name="serializedBody">JSON request payload.</param>
+        /// <param name="referer">Referer URL sent with the request.</param>
+        /// <param name="logContext">Prefix used for diagnostic log messages.</param>
         /// <returns>Raw response body, or <c>null</c> / <c>ERROR:…</c> on failure.</returns>
-        private async Task<string> PostSubmitViaWebViewAsync(string serializedBody, string referer)
+        private async Task<string> PostJsonViaWebViewAsync(string endpoint, string serializedBody, string referer, string logContext)
         {
             List<HttpCookie> cookies = CookiesTools.GetStoredCookies() ?? new List<HttpCookie>();
-            string endpoint = "/api/submit";
-            string bodyJson = serializedBody ?? "{}";
-            string refererUrl = string.IsNullOrWhiteSpace(referer) ? UrlBase + "/submit" : referer;
+            string targetEndpoint = string.IsNullOrWhiteSpace(endpoint) ? "/" : endpoint;
+            if (!targetEndpoint.StartsWith("/", StringComparison.Ordinal))
+            {
+                targetEndpoint = "/" + targetEndpoint;
+            }
 
-            string submitScript =
+            string bodyJson = serializedBody ?? "{}";
+            string refererUrl = string.IsNullOrWhiteSpace(referer) ? UrlBase + "/" : referer;
+
+            string fetchScript =
                 "(async function(){" +
                 "try{" +
                 "var headers={'Accept':'application/json','Content-Type':'application/json'," +
                 "'Origin':" + Serialization.ToJson(UrlBase) + "," +
                 "'Referer':" + Serialization.ToJson(refererUrl) + "};" +
-                "var r=await fetch(" + Serialization.ToJson(endpoint) + ",{method:'POST',credentials:'include',headers:headers,body:" + Serialization.ToJson(bodyJson) + "});" +
+                "var r=await fetch(" + Serialization.ToJson(targetEndpoint) + ",{method:'POST',credentials:'include',headers:headers,body:" + Serialization.ToJson(bodyJson) + "});" +
                 "return await r.text();" +
                 "}catch(e){return 'ERROR:'+e;}" +
                 "})()";
@@ -2437,15 +2475,27 @@ namespace HowLongToBeat.Services
                 });
 
                 webView.NavigateAndWait(UrlBase);
-                Common.LogDebug("ApiSubmitData: WebView POST navigated homepage for challenge");
+                Common.LogDebug($"{logContext}: WebView POST navigated homepage endpoint='{targetEndpoint}'");
                 await Task.Delay(500).ConfigureAwait(false);
 
-                JavaScriptEvaluationResult js = await webView.EvaluateScriptAsync(submitScript).ConfigureAwait(false);
+                JavaScriptEvaluationResult js = await webView.EvaluateScriptAsync(fetchScript).ConfigureAwait(false);
                 string body = js != null && js.Success && js.Result != null ? js.Result.ToString() : null;
-                Common.LogDebug($"ApiSubmitData: WebView POST responseLen={body?.Length ?? 0} preview='{SafeStr(body)}'");
-                PersistHltbWebViewCookies(webView.GetCookies(), "submit WebView POST");
+                Common.LogDebug($"{logContext}: WebView POST responseLen={body?.Length ?? 0} preview='{SafeStr(body)}'");
+                PersistHltbWebViewCookies(webView.GetCookies(), $"{logContext} WebView POST");
                 return body;
             }
+        }
+
+        /// <summary>
+        /// POSTs profile submit payload via an offscreen WebView <c>fetch</c> (same-origin cookies after homepage challenge).
+        /// </summary>
+        /// <param name="serializedBody">JSON <see cref="EditData"/> payload.</param>
+        /// <param name="referer">Submit or edit referer URL.</param>
+        /// <returns>Raw response body, or <c>null</c> / <c>ERROR:…</c> on failure.</returns>
+        private Task<string> PostSubmitViaWebViewAsync(string serializedBody, string referer)
+        {
+            string refererUrl = string.IsNullOrWhiteSpace(referer) ? UrlBase + "/submit" : referer;
+            return PostJsonViaWebViewAsync("/api/submit", serializedBody, refererUrl, "ApiSubmitData");
         }
 
         /// <summary>
@@ -3942,28 +3992,98 @@ namespace HowLongToBeat.Services
         }
 
         /// <summary>
+        /// Retrieves the list of games for the current user, falling back to an offscreen WebView POST on Client Challenge.
+        /// </summary>
+        /// <returns>Tuple containing the parsed <see cref="UserGamesList"/> (or <c>null</c>) and whether failure was due to a Client Challenge.</returns>
+        private async Task<(UserGamesList list, bool isClientChallenge)> GetUserGamesListWithStatusAsync()
+        {
+            try
+            {
+                int effectiveUserId = UserId != 0 ? UserId : (PluginDatabase?.UserHltbData?.UserId ?? 0);
+                if (effectiveUserId <= 0)
+                {
+                    Logger.Warn("GetUserGamesList: missing userId; cannot fetch user games list");
+                    return (null, false);
+                }
+
+                List<HttpCookie> cookies = CookiesTools.GetStoredCookies();
+                UserGamesListParam userGamesListParam = new UserGamesListParam { UserId = effectiveUserId };
+                string payload = Serialization.ToJson(userGamesListParam);
+                string referer = UrlBase + "/";
+                List<KeyValuePair<string, string>> headers = new List<KeyValuePair<string, string>>
+                {
+                    new KeyValuePair<string, string>("Origin", UrlBase),
+                    new KeyValuePair<string, string>("Referer", referer)
+                };
+
+                string url = string.Format(UrlUserGamesList, effectiveUserId);
+                Common.LogDebug($"GetUserGamesList: POST {url} userId={effectiveUserId}");
+                (string json, int statusCode) = await PostJson(url, payload, cookies, headers).ConfigureAwait(false);
+
+                bool isChallenge = LooksLikeClientChallenge(json);
+                bool needsWebViewFallback = string.IsNullOrEmpty(json) || isChallenge || !LooksLikeJson(json);
+
+                if (needsWebViewFallback)
+                {
+                    Logger.Warn($"GetUserGamesList: Client Challenge or non-JSON response (status={statusCode}, responseLen={json?.Length ?? 0}); retrying POST via WebView");
+                    string endpoint = $"/api/user/{effectiveUserId}/games/list";
+                    string webViewJson = await PostJsonViaWebViewAsync(endpoint, payload, referer, "GetUserGamesList").ConfigureAwait(false);
+                    if (!string.IsNullOrEmpty(webViewJson)
+                        && !webViewJson.StartsWith("ERROR:", StringComparison.Ordinal)
+                        && LooksLikeJson(webViewJson)
+                        && !LooksLikeClientChallenge(webViewJson))
+                    {
+                        json = webViewJson;
+                        Logger.Info($"GetUserGamesList: WebView POST ok userId={effectiveUserId}");
+                    }
+                    else
+                    {
+                        bool stillChallenge = isChallenge || LooksLikeClientChallenge(webViewJson);
+                        Logger.Warn($"GetUserGamesList: WebView POST failed or still blocked (isChallenge={stillChallenge}, responseLen={webViewJson?.Length ?? 0})");
+                        if (stillChallenge)
+                        {
+                            NotifyClientChallengeOnce();
+                        }
+
+                        return (null, stillChallenge);
+                    }
+                }
+                else if (statusCode < 200 || statusCode >= 300)
+                {
+                    Logger.Warn($"GetUserGamesList: HTTP {statusCode} for userId={effectiveUserId}");
+                    return (null, false);
+                }
+
+                bool parsed = Serialization.TryFromJson(json, out UserGamesList userGamesList, out Exception parseEx);
+                if (parseEx != null)
+                {
+                    Common.LogError(parseEx, false, false, PluginDatabase.PluginName);
+                }
+
+                if (!parsed || userGamesList?.Data?.GamesList == null)
+                {
+                    Logger.Warn($"GetUserGamesList: could not parse UserGamesList JSON response (userId={effectiveUserId}, responseLen={json?.Length ?? 0})");
+                    return (null, false);
+                }
+
+                Common.LogDebug($"GetUserGamesList: ok userId={effectiveUserId} count={userGamesList.Data.GamesList.Count}");
+                return (userGamesList, false);
+            }
+            catch (Exception ex)
+            {
+                Common.LogError(ex, false, true, PluginDatabase.PluginName);
+                return (null, false);
+            }
+        }
+
+        /// <summary>
         /// Retrieves the list of games for the current user.
         /// </summary>
         /// <returns>Returns a <see cref="UserGamesList"/> object.</returns>
         private async Task<UserGamesList> GetUserGamesList()
         {
-            try
-            {
-                List<HttpCookie> cookies = CookiesTools.GetStoredCookies();
-
-                UserGamesListParam userGamesListParam = new UserGamesListParam { UserId = UserId };
-                string payload = Serialization.ToJson(userGamesListParam);
-
-                (string json, _) = await PostJson(string.Format(UrlUserGamesList, UserId), payload, cookies);
-                _ = Serialization.TryFromJson(json, out UserGamesList userGamesList);
-
-                return userGamesList;
-            }
-            catch (Exception ex)
-            {
-                Common.LogError(ex, false, true, PluginDatabase.PluginName);
-                return null;
-            }
+            (UserGamesList list, _) = await GetUserGamesListWithStatusAsync().ConfigureAwait(false);
+            return list;
         }
 
         /// <summary>
@@ -4051,49 +4171,100 @@ namespace HowLongToBeat.Services
         }
 
         /// <summary>
-        /// Retrieves the edit data for a specific user game entry.
+        /// Retrieves the edit data for a specific user game entry, falling back to an offscreen WebView on Client Challenge.
         /// </summary>
         /// <param name="gameName">The name of the game.</param>
         /// <param name="userGameId">The user game ID.</param>
-        /// <returns>Returns an <see cref="EditData"/> object.</returns>
+        /// <returns>Returns an <see cref="EditData"/> object, or <c>null</c> when unavailable.</returns>
         public async Task<EditData> GetEditData(string gameName, string userGameId)
         {
             Logger.Info($"GetEditData({gameName}, {userGameId})");
-            try
+            string editUrl = string.Format(UrlPostDataEdit, userGameId);
+
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                List<HttpCookie> cookies = CookiesTools.GetStoredCookies();
+                try
+                {
+                    List<HttpCookie> cookies = CookiesTools.GetStoredCookies();
+                    string response = await Web.DownloadStringData(editUrl, cookies).ConfigureAwait(false);
+                    bool usedWebView = false;
+                    bool wasChallenge = false;
 
-                string response = await Web.DownloadStringData(string.Format(UrlPostDataEdit, userGameId), cookies);
-                if (string.IsNullOrEmpty(response) || !response.Contains("__NEXT_DATA__"))
-                {
-                    Logger.Warn($"No EditData for {gameName} - {userGameId}");
-                    return null;
-                }
+                    if (string.IsNullOrEmpty(response) || LooksLikeClientChallenge(response) || !response.Contains("__NEXT_DATA__"))
+                    {
+                        bool isChallenge = LooksLikeClientChallenge(response);
+                        wasChallenge = isChallenge;
+                        Logger.Warn($"GetEditData({gameName}, {userGameId}): Client Challenge or missing __NEXT_DATA__ (attempt={attempt + 1}, isChallenge={isChallenge}, responseLen={response?.Length ?? 0}); trying WebView fallback");
+                        using (CancellationTokenSource wvCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(SyncRequestTimeoutMs)))
+                        {
+                            Tuple<string, List<HttpCookie>> wv = await Web.DownloadSourceDataWebView(
+                                editUrl,
+                                cookies,
+                                true,
+                                CookiesDomains,
+                                false,
+                                true,
+                                null,
+                                wvCts.Token).ConfigureAwait(false);
+                            if (wv?.Item2 != null && wv.Item2.Count > 0)
+                            {
+                                PersistHltbWebViewCookies(wv.Item2, "GetEditData WebView");
+                            }
 
-                string jsonData = UtilityTools.GetJsonInString(response, @"<script[ ]?id=""__NEXT_DATA__""[ ]?type=""application/json"">");
-                _ = Serialization.TryFromJson(jsonData, out NEXT_DATA next_data, out Exception parseEx);
-                if (parseEx != null)
-                {
-                    Common.LogError(parseEx, false, false, PluginDatabase.PluginName);
-                }
+                            response = wv?.Item1 ?? string.Empty;
+                            usedWebView = true;
+                            Common.LogDebug($"GetEditData({gameName}, {userGameId}): WebView responseLen={response.Length}");
+                        }
+                    }
 
-                return next_data?.Props?.PageProps?.EditData?.UserId != null
-                    ? next_data.Props.PageProps.EditData
-                    : throw new Exception($"No EditData find for {gameName} - {userGameId}");
-            }
-            catch (Exception ex)
-            {
-                if (IsFirst)
-                {
-                    IsFirst = false;
-                    return await GetEditData(gameName, userGameId);
+                    if (string.IsNullOrEmpty(response) || !response.Contains("__NEXT_DATA__"))
+                    {
+                        if (wasChallenge || LooksLikeClientChallenge(response))
+                        {
+                            Logger.Warn($"GetEditData({gameName}, {userGameId}): still blocked by Client Challenge after WebView fallback");
+                            NotifyClientChallengeOnce();
+                        }
+                        else
+                        {
+                            Logger.Warn($"No EditData for {gameName} - {userGameId}");
+                        }
+
+                        return null;
+                    }
+
+                    if (usedWebView)
+                    {
+                        Logger.Info($"GetEditData({gameName}, {userGameId}): WebView fallback ok");
+                    }
+
+                    string jsonData = UtilityTools.GetJsonInString(response, @"<script[ ]?id=""__NEXT_DATA__""[ ]?type=""application/json"">");
+                    _ = Serialization.TryFromJson(jsonData, out NEXT_DATA next_data, out Exception parseEx);
+                    if (parseEx != null)
+                    {
+                        Common.LogError(parseEx, false, false, PluginDatabase.PluginName);
+                    }
+
+                    if (next_data?.Props?.PageProps?.EditData?.UserId != null)
+                    {
+                        return next_data.Props.PageProps.EditData;
+                    }
+
+                    throw new Exception($"No EditData find for {gameName} - {userGameId}");
                 }
-                else
+                catch (Exception ex)
                 {
+                    if (attempt == 0)
+                    {
+                        Logger.Warn($"GetEditData({gameName}, {userGameId}): retrying once after error: {ex.Message}");
+                        continue;
+                    }
+
                     Common.LogError(ex, false, true, PluginDatabase.PluginName);
                     return null;
                 }
             }
+
+            return null;
         }
 
         /// <summary>
@@ -4182,7 +4353,7 @@ namespace HowLongToBeat.Services
             try
             {
                 var task = Task.Run(() => GetUserDataAsync());
-                if (!task.Wait(15000))
+                if (!task.Wait(SyncRequestTimeoutMs))
                 {
                     try { Logger.Warn("GetUserData timed out"); } catch { }
                     return null;
@@ -4193,6 +4364,100 @@ namespace HowLongToBeat.Services
             {
                 try { Common.LogError(ex, false, false, PluginDatabase?.PluginName); } catch { }
                 return null;
+            }
+        }
+
+        /// <summary>
+        /// Resolves an existing submission ID from a single user games list fetch, distinguishing
+        /// <see cref="HltbSubmissionLookupStatus.NotFound"/> from <see cref="HltbSubmissionLookupStatus.Failed"/>.
+        /// </summary>
+        /// <param name="gameId">HowLongToBeat game ID.</param>
+        /// <param name="preferredUserGameId">Optional locally cached user submission ID to check first.</param>
+        /// <returns>A tri-state <see cref="HltbSubmissionLookupResult"/>.</returns>
+        public async Task<HltbSubmissionLookupResult> ResolveExistingSubmissionIdAsync(string gameId, string preferredUserGameId = null)
+        {
+            try
+            {
+                (UserGamesList ug, bool isClientChallenge) = await GetUserGamesListWithStatusAsync().ConfigureAwait(false);
+                if (ug?.Data?.GamesList == null)
+                {
+                    return new HltbSubmissionLookupResult
+                    {
+                        Status = HltbSubmissionLookupStatus.Failed,
+                        IsClientChallenge = isClientChallenge
+                    };
+                }
+
+                if (!preferredUserGameId.IsNullOrEmpty())
+                {
+                    GamesList preferredMatch = ug.Data.GamesList.Find(x => x != null && x.Id > 0 && x.Id.ToString().IsEqual(preferredUserGameId) && x.GameId.ToString().IsEqual(gameId));
+                    if (preferredMatch != null)
+                    {
+                        Common.LogDebug($"ResolveExistingSubmissionId: matched preferredUserGameId={preferredUserGameId} for gameId={gameId}");
+                        return new HltbSubmissionLookupResult
+                        {
+                            Status = HltbSubmissionLookupStatus.Found,
+                            SubmissionId = preferredMatch.Id.ToString()
+                        };
+                    }
+                }
+
+                GamesList gameMatch = ug.Data.GamesList.Find(x => x != null && x.Id > 0 && x.GameId.ToString().IsEqual(gameId));
+                if (gameMatch != null)
+                {
+                    Common.LogDebug($"ResolveExistingSubmissionId: matched gameId={gameId} -> submissionId={gameMatch.Id}");
+                    return new HltbSubmissionLookupResult
+                    {
+                        Status = HltbSubmissionLookupStatus.Found,
+                        SubmissionId = gameMatch.Id.ToString()
+                    };
+                }
+
+                Common.LogDebug($"ResolveExistingSubmissionId: no existing entry for gameId={gameId} (checked {ug.Data.GamesList.Count} entries)");
+                return new HltbSubmissionLookupResult
+                {
+                    Status = HltbSubmissionLookupStatus.NotFound
+                };
+            }
+            catch (Exception ex)
+            {
+                Common.LogError(ex, false, true, PluginDatabase.PluginName);
+                return new HltbSubmissionLookupResult
+                {
+                    Status = HltbSubmissionLookupStatus.Failed
+                };
+            }
+        }
+
+        /// <summary>
+        /// Synchronous wrapper for <see cref="ResolveExistingSubmissionIdAsync"/>.
+        /// </summary>
+        /// <param name="gameId">HowLongToBeat game ID.</param>
+        /// <param name="preferredUserGameId">Optional locally cached user submission ID to check first.</param>
+        /// <returns>A tri-state <see cref="HltbSubmissionLookupResult"/>.</returns>
+        public HltbSubmissionLookupResult ResolveExistingSubmissionId(string gameId, string preferredUserGameId = null)
+        {
+            try
+            {
+                var task = Task.Run(() => ResolveExistingSubmissionIdAsync(gameId, preferredUserGameId));
+                if (!task.Wait(SyncRequestTimeoutMs))
+                {
+                    Logger.Warn($"ResolveExistingSubmissionId({gameId}) timed out after {SyncRequestTimeoutMs}ms");
+                    return new HltbSubmissionLookupResult
+                    {
+                        Status = HltbSubmissionLookupStatus.Failed
+                    };
+                }
+
+                return task.Result;
+            }
+            catch (Exception ex)
+            {
+                Common.LogError(ex, false, true, PluginDatabase.PluginName);
+                return new HltbSubmissionLookupResult
+                {
+                    Status = HltbSubmissionLookupStatus.Failed
+                };
             }
         }
 
@@ -4221,7 +4486,7 @@ namespace HowLongToBeat.Services
             try
             {
                 var task = Task.Run(() => FindIdExistingAsync(gameId));
-                if (!task.Wait(15000))
+                if (!task.Wait(SyncRequestTimeoutMs))
                 {
                     try { Logger.Warn($"FindIdExisting({gameId}) timed out"); } catch { }
                     return null;
@@ -4243,7 +4508,7 @@ namespace HowLongToBeat.Services
             try
             {
                 var task = Task.Run(() => GetUserDataAsync());
-                if (!task.Wait(15000))
+                if (!task.Wait(SyncRequestTimeoutMs))
                 {
                     try { Logger.Warn($"GetUserData (sync) timed out"); } catch { }
                     return null;
@@ -4262,7 +4527,7 @@ namespace HowLongToBeat.Services
             try
             {
                 var task = Task.Run(() => GetUserGamesList());
-                if (!task.Wait(15000))
+                if (!task.Wait(SyncRequestTimeoutMs))
                 {
                     try { Logger.Warn($"EditIdExist({userGameId}) timed out"); } catch { }
                     return false;
