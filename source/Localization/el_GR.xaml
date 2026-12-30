@@ -260,7 +260,7 @@ This is not the same as the Replays list on your profile.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatSetGameStatusToHltbManual">Sync game status to HowLongToBeat</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatSetCurrentCompletedTimeManualOn">Ορίστε τον τρέχοντα ολοκληρωμένο χρόνο παιχνιδιού ως ενεργό</sys:String>
-    <sys:String x:Key="LOCHowLongToBeatSetCurrentMultiTimeManualOn">Ορίστε τον τρέχοντα εσφαλμένο χρόνο παιχνιδιού ως ενεργό</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatSetCurrentMultiTimeManualOn">Set your current multi playtime on</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatSetCurrentTime">Θέλετε να αποστείλετε τον τρέχοντα χρόνο παιχνιδιού;</sys:String>
 
