@@ -132,7 +132,7 @@ namespace HowLongToBeat.Services
                                 Action = (mainMenuItem) => Database.SetCurrentPlaytime(ids, true, true, false, false, true)
                             });
                         }
-                        else
+                        else if (gameData.GameType == GameType.Multi)
                         {
                             gameMenuItems.Add(new GameMenuItem
                             {
