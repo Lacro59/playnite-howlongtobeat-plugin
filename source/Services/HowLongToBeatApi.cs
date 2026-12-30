@@ -2153,10 +2153,10 @@ namespace HowLongToBeat.Services
                 "}catch(e){return 'ERROR:'+e;}" +
                 "})()";
 
+            // Leave UserAgent unset to avoid Playnite OffscreenWebView DevTools async-void race on Dispose.
             WebViewSettings webViewSettings = new WebViewSettings
             {
-                JavaScriptEnabled = true,
-                UserAgent = Web.UserAgent
+                JavaScriptEnabled = true
             };
 
             using (IWebView webView = API.Instance.WebViews.CreateOffscreenView(webViewSettings))
@@ -2289,10 +2289,10 @@ namespace HowLongToBeat.Services
                 "}catch(e){return 'ERROR:'+e;}" +
                 "})()";
 
+            // Leave UserAgent unset to avoid Playnite OffscreenWebView DevTools async-void race on Dispose.
             WebViewSettings webViewSettings = new WebViewSettings
             {
-                JavaScriptEnabled = true,
-                UserAgent = Web.UserAgent
+                JavaScriptEnabled = true
             };
 
             using (IWebView webView = API.Instance.WebViews.CreateOffscreenView(webViewSettings))
@@ -2401,10 +2401,10 @@ namespace HowLongToBeat.Services
                 "}catch(e){return 'ERROR:'+e;}" +
                 "})()";
 
+            // Leave UserAgent unset to avoid Playnite OffscreenWebView DevTools async-void race on Dispose.
             WebViewSettings webViewSettings = new WebViewSettings
             {
-                JavaScriptEnabled = true,
-                UserAgent = Web.UserAgent
+                JavaScriptEnabled = true
             };
 
             using (IWebView webView = API.Instance.WebViews.CreateOffscreenView(webViewSettings))
@@ -2498,10 +2498,10 @@ namespace HowLongToBeat.Services
                 "}catch(e){return 'ERROR:'+e;}" +
                 "})()";
 
+            // Leave UserAgent unset to avoid Playnite OffscreenWebView DevTools async-void race on Dispose.
             WebViewSettings webViewSettings = new WebViewSettings
             {
-                JavaScriptEnabled = true,
-                UserAgent = Web.UserAgent
+                JavaScriptEnabled = true
             };
 
             using (IWebView webView = API.Instance.WebViews.CreateOffscreenView(webViewSettings))
