@@ -31,6 +31,13 @@ namespace HowLongToBeat.Services
 
         private static bool DontSetToHtlb { get; set; } = false;
 
+        private readonly object _batchDownloadSync = new object();
+        private bool _isBatchDownloadActive = false;
+        private readonly List<string> _batchRateLimitedGames = new List<string>();
+        private readonly HashSet<Guid> _batchRateLimitedIds = new HashSet<Guid>();
+        private bool _batchClientChallengeHit = false;
+        private int _batchSkippedOnChallengeCount = 0;
+
 
         public HowLongToBeatDatabase(HowLongToBeatSettings pluginSettings, string pluginUserDataPath) : base(pluginSettings, "HowLongToBeat", pluginUserDataPath)
         {
@@ -255,9 +262,151 @@ namespace HowLongToBeat.Services
         }
 
 
+        /// <summary>
+        /// Refreshes a batch of games while tracking HTTP 429 failures and Client Challenges
+        /// so the user receives a summary notification at the end of bulk downloads.
+        /// </summary>
+        public override void Refresh(IEnumerable<Guid> ids, string message)
+        {
+            List<Guid> idList = ids == null ? new List<Guid>() : ids.ToList();
+            bool ownBatch = false;
+
+            if (idList.Count > 1)
+            {
+                lock (_batchDownloadSync)
+                {
+                    if (!_isBatchDownloadActive)
+                    {
+                        _isBatchDownloadActive = true;
+                        _batchRateLimitedGames.Clear();
+                        _batchRateLimitedIds.Clear();
+                        _batchClientChallengeHit = false;
+                        _batchSkippedOnChallengeCount = 0;
+                        ownBatch = true;
+                    }
+                }
+            }
+
+            try
+            {
+                base.Refresh(idList, message);
+            }
+            finally
+            {
+                if (ownBatch)
+                {
+                    List<string> rateLimitedSnapshot;
+                    bool challengeHit;
+                    int skippedCount;
+
+                    lock (_batchDownloadSync)
+                    {
+                        _isBatchDownloadActive = false;
+                        rateLimitedSnapshot = new List<string>(_batchRateLimitedGames);
+                        challengeHit = _batchClientChallengeHit;
+                        skippedCount = _batchSkippedOnChallengeCount;
+                        _batchRateLimitedGames.Clear();
+                        _batchRateLimitedIds.Clear();
+                        _batchClientChallengeHit = false;
+                        _batchSkippedOnChallengeCount = 0;
+                    }
+
+                    NotifyBatchDownloadIssues(rateLimitedSnapshot, challengeHit, skippedCount);
+                }
+            }
+        }
+
+        private void RecordBatchRateLimitedGame(Guid gameId, string gameName)
+        {
+            if (gameId == Guid.Empty)
+            {
+                return;
+            }
+
+            lock (_batchDownloadSync)
+            {
+                if (_isBatchDownloadActive && _batchRateLimitedIds.Add(gameId))
+                {
+                    _batchRateLimitedGames.Add(string.IsNullOrWhiteSpace(gameName) ? gameId.ToString() : gameName);
+                }
+            }
+        }
+
+        private void RecordBatchClientChallenge()
+        {
+            lock (_batchDownloadSync)
+            {
+                if (_isBatchDownloadActive)
+                {
+                    _batchClientChallengeHit = true;
+                }
+            }
+        }
+
+        private void NotifyBatchDownloadIssues(List<string> rateLimitedGames, bool challengeHit, int skippedCount)
+        {
+            try
+            {
+                if (challengeHit)
+                {
+                    Logger.Warn($"[HowLongToBeat][Refresh] Batch stopped after Client Challenge (skipped={skippedCount}, rateLimited={rateLimitedGames.Count})");
+                    if (skippedCount > 0)
+                    {
+                        API.Instance.Notifications.Add(new NotificationMessage(
+                            $"{PluginName}-BatchClientChallenge",
+                            PluginName + Environment.NewLine + string.Format(
+                                ResourceProvider.GetString("LOCHowLongToBeatClientChallengeBatchStopped"),
+                                skippedCount),
+                            NotificationType.Error));
+                    }
+                }
+
+                if (rateLimitedGames.Count > 0)
+                {
+                    const int maxExamples = 5;
+                    string examples = string.Join(", ", rateLimitedGames.Take(maxExamples));
+                    if (rateLimitedGames.Count > maxExamples)
+                    {
+                        examples += ", ...";
+                    }
+
+                    Logger.Warn($"[HowLongToBeat][Refresh] Batch completed with unresolved HTTP 429 rate limits count={rateLimitedGames.Count} samples='{examples}'");
+                    API.Instance.Notifications.Add(new NotificationMessage(
+                        $"{PluginName}-BatchRateLimited",
+                        PluginName + Environment.NewLine + string.Format(
+                            ResourceProvider.GetString("LOCHowLongToBeatRateLimitedSummary"),
+                            rateLimitedGames.Count,
+                            examples),
+                        NotificationType.Error));
+                }
+            }
+            catch (Exception ex)
+            {
+                Common.LogError(ex, false, false, PluginName);
+            }
+        }
+
+        /// <summary>
+        /// Searches and adds HowLongToBeat (or VNDB) data for a single game.
+        /// </summary>
         public void AddData(Game game)
         {
-            if (game == null)
+            AddData(game, CancellationToken.None, out _, out _);
+        }
+
+        /// <summary>
+        /// Searches and adds HowLongToBeat (or VNDB) data for a single game while reporting HTTP 429 rate limits and Client Challenges.
+        /// </summary>
+        /// <param name="game">Game to populate.</param>
+        /// <param name="cancellationToken">Caller cancellation token.</param>
+        /// <param name="rateLimited">True when search ended due to unresolved HTTP 429 rate limiting.</param>
+        /// <param name="clientChallenge">True when search was blocked by a Client Challenge.</param>
+        public void AddData(Game game, CancellationToken cancellationToken, out bool rateLimited, out bool clientChallenge)
+        {
+            rateLimited = false;
+            clientChallenge = false;
+
+            if (game == null || cancellationToken.IsCancellationRequested)
             {
                 return;
             }
@@ -283,12 +432,20 @@ namespace HowLongToBeat.Services
             }
 
             string platform = GetSearchPlatform(game);
+            bool hitRateLimit = false;
+            bool hitChallenge = false;
+            bool hitTimeout = false;
 
             Func<string, bool> tryAddWithPlatform = (platformFilter) =>
             {
                 try
                 {
-                    HltbDataUser auto = HowLongToBeatApi.SearchDataAuto(game.Name, platformFilter);
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return false;
+                    }
+
+                    HltbDataUser auto = HowLongToBeatApi.SearchDataAuto(game.Name, platformFilter, cancellationToken, out bool autoRateLimited, out bool autoChallenge, out bool autoTimedOut);
                     if (auto != null)
                     {
                         gameHowLongToBeat.Items = new List<HltbDataUser> { auto };
@@ -297,46 +454,88 @@ namespace HowLongToBeat.Services
                         return true;
                     }
 
-                    if (PluginSettings?.UseMatchValue == true)
+                    if (autoChallenge)
                     {
-                        var results = TaskHelpers.RunSyncWithTimeout(() => HowLongToBeatApi.SearchTwoMethod(game.Name, platformFilter), 15000);
-                        if (results != null && results.Count == 1 && results[0]?.Data != null)
-                        {
-                            var single = results[0];
-                            bool accept = false;
+                        hitChallenge = true;
+                        Logger.Warn($"[HowLongToBeat][AddData] Skipping fallbacks for '{game.Name}' due to Client Challenge");
+                        return false;
+                    }
 
-                            try
+                    if (autoRateLimited)
+                    {
+                        hitRateLimit = true;
+                        Logger.Warn($"[HowLongToBeat][AddData] Skipping fallbacks for '{game.Name}' after unresolved HTTP 429 rate limit");
+                        return false;
+                    }
+
+                    if (autoTimedOut)
+                    {
+                        hitTimeout = true;
+                        Logger.Warn($"[HowLongToBeat][AddData] Skipping fallbacks for '{game.Name}' after search timeout");
+                        return false;
+                    }
+
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return false;
+                    }
+
+                    int fallbackTimeoutMs = 15000 + HowLongToBeatApi.MaxSearch429WaitBudgetMs;
+                    var batchFallback = TaskHelpers.RunSyncWithTimeout(
+                        ct => HowLongToBeatApi.SearchTwoMethodWithStatusAsync(game.Name, platformFilter, false, ct),
+                        fallbackTimeoutMs,
+                        cancellationToken,
+                        Logger);
+
+                    if (batchFallback != null && batchFallback.ClientChallenge)
+                    {
+                        hitChallenge = true;
+                        return false;
+                    }
+
+                    if (batchFallback != null && batchFallback.RateLimited)
+                    {
+                        hitRateLimit = true;
+                        return false;
+                    }
+
+                    List<HltbSearch> data = batchFallback?.Results ?? new List<HltbSearch>();
+
+                    if (PluginSettings?.UseMatchValue == true && data.Count == 1 && data[0]?.Data != null)
+                    {
+                        var single = data[0];
+                        bool accept = false;
+
+                        try
+                        {
+                            if (single.MatchPercent >= 80)
                             {
-                                if (single.MatchPercent >= 80)
+                                accept = true;
+                            }
+                            else
+                            {
+                                var n1 = PlayniteTools.NormalizeGameName(game?.Name ?? string.Empty, true, true);
+                                var n2 = PlayniteTools.NormalizeGameName(single.Data?.Name ?? string.Empty, true, true);
+                                if (!string.IsNullOrEmpty(n1) && !string.IsNullOrEmpty(n2) && n1.IsEqual(n2))
                                 {
                                     accept = true;
                                 }
-                                else
-                                {
-                                    var n1 = PlayniteTools.NormalizeGameName(game?.Name ?? string.Empty, true, true);
-                                    var n2 = PlayniteTools.NormalizeGameName(single.Data?.Name ?? string.Empty, true, true);
-                                    if (!string.IsNullOrEmpty(n1) && !string.IsNullOrEmpty(n2) && n1.IsEqual(n2))
-                                    {
-                                        accept = true;
-                                    }
-                                }
                             }
-                            catch
-                            {
-                                accept = false;
-                            }
+                        }
+                        catch
+                        {
+                            accept = false;
+                        }
 
-                            if (accept)
-                            {
-                                gameHowLongToBeat.Items = new List<HltbDataUser> { single.Data };
-                                gameHowLongToBeat.DateLastRefresh = DateTime.Now;
-                                AddOrUpdate(gameHowLongToBeat);
-                                return true;
-                            }
+                        if (accept)
+                        {
+                            gameHowLongToBeat.Items = new List<HltbDataUser> { single.Data };
+                            gameHowLongToBeat.DateLastRefresh = DateTime.Now;
+                            AddOrUpdate(gameHowLongToBeat);
+                            return true;
                         }
                     }
 
-                    List<HltbSearch> data = TaskHelpers.RunSyncWithTimeout(() => HowLongToBeatApi.SearchTwoMethod(game.Name, platformFilter), 15000) ?? new List<HltbSearch>();
                     if (data.Count == 1 && PluginSettings.AutoAccept)
                     {
                         gameHowLongToBeat.Items = new List<HltbDataUser>() { data.First().Data };
@@ -381,6 +580,13 @@ namespace HowLongToBeat.Services
                 return;
             }
 
+            if (hitRateLimit || hitChallenge || hitTimeout)
+            {
+                rateLimited = hitRateLimit;
+                clientChallenge = hitChallenge;
+                return;
+            }
+
             // 2) Fall back to no platform filter (more permissive; matches manual search behavior)
             if (!platform.IsNullOrEmpty())
             {
@@ -388,6 +594,9 @@ namespace HowLongToBeat.Services
                 {
                     return;
                 }
+
+                rateLimited = hitRateLimit;
+                clientChallenge = hitChallenge;
             }
         }
 
@@ -493,11 +702,34 @@ namespace HowLongToBeat.Services
             Game game = API.Instance.Database.Games.Get(id);
             LogVerbose($"RefreshNoLoader({game?.Name} - {game?.Id})");
 
+            lock (_batchDownloadSync)
+            {
+                if (_isBatchDownloadActive && _batchClientChallengeHit)
+                {
+                    _batchSkippedOnChallengeCount++;
+                    LogVerbose($"[HowLongToBeat][RefreshNoLoader] Skipping '{game?.Name}' due to earlier Client Challenge in current batch");
+                    return;
+                }
+            }
+
             GameHowLongToBeat loadedItem = Get(id, true);
             if (loadedItem.GetData().Id.IsNullOrEmpty())
             {
                 LogVerbose($"No data, try to add");
-                AddData(game);
+                AddData(game, cancellationToken, out bool rateLimited, out bool clientChallenge);
+                if (clientChallenge)
+                {
+                    RecordBatchClientChallenge();
+                    return;
+                }
+
+                if (rateLimited)
+                {
+                    RecordBatchRateLimitedGame(id, game?.Name);
+                    LogVerbose($"Rate-limited after retries (not cached): '{game?.Name}'");
+                    return;
+                }
+
                 loadedItem = Get(id, true);
                 if (loadedItem.GetData().Id.IsNullOrEmpty())
                 {
@@ -531,7 +763,8 @@ namespace HowLongToBeat.Services
 
                     if (HowLongToBeatApi != null)
                     {
-                        HltbDataUser updated = TaskHelpers.RunSyncWithTimeout(() => HowLongToBeatApi.UpdateGameData(loadedItem.Items.First()), 15000);
+                        int updateTimeoutMs = 15000 + (int)Math.Min(HowLongToBeatApi.MaxSearch429WaitBudgetMs, HowLongToBeatApi.GetSearchBackoffRemaining().TotalMilliseconds);
+                        HltbDataUser updated = TaskHelpers.RunSyncWithTimeout(() => HowLongToBeatApi.UpdateGameData(loadedItem.Items.First()), updateTimeoutMs);
                         loadedItem.Items = new List<HltbDataUser> { updated != null ? updated : loadedItem.Items.First() };
                     }
                     else

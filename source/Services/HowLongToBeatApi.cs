@@ -507,9 +507,67 @@ namespace HowLongToBeat.Services
 
         private const int RecentStatusWindow = 200;
 
+        /// <summary>
+        /// Outcome of a search API request against HowLongToBeat.
+        /// </summary>
+        internal enum ApiSearchOutcomeStatus
+        {
+            /// <summary>Search succeeded with one or more matching items.</summary>
+            Success,
+            /// <summary>Search succeeded (HTTP 2xx) with no matching items.</summary>
+            Empty,
+            /// <summary>Search failed due to HTTP 429 rate limiting after bounded retries.</summary>
+            RateLimited,
+            /// <summary>Search was blocked by a Client Challenge page.</summary>
+            ClientChallenge,
+            /// <summary>Search failed due to a network error or non-2xx HTTP status.</summary>
+            Error,
+            /// <summary>Search was canceled by the caller.</summary>
+            Canceled
+        }
+
+        /// <summary>
+        /// Detailed result returned by internal search helpers so callers can react to HTTP 429 or challenges without shared mutable state.
+        /// </summary>
+        internal sealed class ApiSearchOutcome
+        {
+            /// <summary>Parsed search result when available, otherwise null.</summary>
+            public SearchResult Result { get; set; }
+
+            /// <summary>Outcome classification.</summary>
+            public ApiSearchOutcomeStatus Status { get; set; }
+
+            /// <summary>HTTP status code received, or 0 when unavailable.</summary>
+            public int HttpStatusCode { get; set; }
+        }
+
+        /// <summary>
+        /// Result wrapper returned by <see cref="SearchTwoMethodWithStatusAsync"/>.
+        /// </summary>
+        internal sealed class HltbSearchBatchResult
+        {
+            /// <summary>Merged search candidates.</summary>
+            public List<HltbSearch> Results { get; set; } = new List<HltbSearch>();
+
+            /// <summary>True when at least one search call ended in unresolved HTTP 429 rate limiting.</summary>
+            public bool RateLimited { get; set; }
+
+            /// <summary>True when at least one search call was blocked by a Client Challenge.</summary>
+            public bool ClientChallenge { get; set; }
+
+            /// <summary>True when the search was canceled before completion.</summary>
+            public bool Canceled { get; set; }
+        }
+
         private DateTime SearchBackoffUntil = DateTime.MinValue;
         private int SearchBackoffLimit = 0;
+        private int _consecutiveSearch429Count = 0;
         private readonly object BackoffSync = new object();
+
+        private const int DefaultSearchBackoffSeconds = 30;
+        private const int MaxSearchBackoffSeconds = 120;
+        private const int MaxSearch429Retries = 2;
+        internal const int MaxSearch429WaitBudgetMs = ((MaxSearch429Retries + 1) * 45000) + (MaxSearch429Retries * MaxSearchBackoffSeconds * 1000);
 
         private string CachedAuthToken = null;
         private Dictionary<string, string> CachedAuthHeaderParts = null;
@@ -2643,9 +2701,27 @@ namespace HowLongToBeat.Services
         /// <returns>Returns a list of <see cref="HltbDataUser"/> matching the search.</returns>
         private async Task<List<HltbDataUser>> Search(string name, string platform = "")
         {
+            var outcome = await SearchWithOutcomeAsync(name, platform, CancellationToken.None).ConfigureAwait(false);
+            return outcome.Items;
+        }
+
+        /// <summary>
+        /// Searches for games on HowLongToBeat by name and platform and returns the API outcome status.
+        /// </summary>
+        private async Task<(List<HltbDataUser> Items, ApiSearchOutcomeStatus Status)> SearchWithOutcomeAsync(string name, string platform, CancellationToken cancellationToken)
+        {
             try
             {
-                SearchResult searchResult = await ApiSearch(name, platform);
+                ApiSearchOutcome apiOutcome = await ApiSearchCoreAsync(name, platform, cancellationToken).ConfigureAwait(false);
+                ApiSearchOutcomeStatus outcomeStatus = apiOutcome?.Status ?? ApiSearchOutcomeStatus.Error;
+                SearchResult searchResult = apiOutcome?.Result;
+
+                if (outcomeStatus == ApiSearchOutcomeStatus.RateLimited ||
+                    outcomeStatus == ApiSearchOutcomeStatus.ClientChallenge ||
+                    outcomeStatus == ApiSearchOutcomeStatus.Canceled)
+                {
+                    return (new List<HltbDataUser>(), outcomeStatus);
+                }
 
                 List<HltbDataUser> search = searchResult?.Data?.Select(x =>
                     new HltbDataUser
@@ -2675,7 +2751,7 @@ namespace HowLongToBeat.Services
                     try
                     {
                         int target = ConcurrencyController?.TargetConcurrency ?? MaxParallelGameDataDownloads;
-                        await AdjustSemaphoreLimit(DynamicSemaphore, () => CurrentSemaphoreLimit, l => CurrentSemaphoreLimit = l, target, ConcurrencySync, "Search");
+                        await AdjustSemaphoreLimit(DynamicSemaphore, () => CurrentSemaphoreLimit, l => CurrentSemaphoreLimit = l, target, ConcurrencySync, "Search", cancellationToken).ConfigureAwait(false);
                     }
                     catch { }
 
@@ -2694,7 +2770,7 @@ namespace HowLongToBeat.Services
                                     Common.LogDebug($"Search: waiting semaphore for id={x.Id} target={targetGameLog} currentLimit={CurrentSemaphoreLimit} available={availableGameLog} inFlight={inFlightGameLog}");
                                 }
                                 catch { }
-                                var acquired = await DynamicSemaphore.WaitAsync(TimeSpan.FromSeconds(10));
+                                var acquired = await DynamicSemaphore.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
                                 if (!acquired)
                                 {
                                     Logger.Warn($"Search: timeout waiting for game data semaphore for id={x.Id}");
@@ -2709,6 +2785,10 @@ namespace HowLongToBeat.Services
                                     Common.LogDebug($"Search: acquired semaphore for id={x.Id} target={targetGameLog} currentLimit={CurrentSemaphoreLimit} available={availableGameLog} inFlight={inFlightGameLog}");
                                 }
                                 catch { }
+                            }
+                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                            {
+                                return;
                             }
                             catch (Exception ex)
                             {
@@ -2731,11 +2811,12 @@ namespace HowLongToBeat.Services
                                     }
                                     else
                                     {
-                                        using (var ctsGame = new CancellationTokenSource(GameDataDownloadTimeoutMs))
+                                        using (var ctsGame = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                                         {
+                                            ctsGame.CancelAfter(GameDataDownloadTimeoutMs);
                                             try
                                             {
-                                                x.GameHltbData = await GetGameData(x.Id, ctsGame.Token);
+                                                x.GameHltbData = await GetGameData(x.Id, ctsGame.Token).ConfigureAwait(false);
                                                 x.NeedsDetails = false;
                                             }
                                             catch (OperationCanceledException)
@@ -2771,19 +2852,23 @@ namespace HowLongToBeat.Services
                         }
                     }).ToArray();
 
-                    await Task.WhenAll(tasks);
+                    await Task.WhenAll(tasks).ConfigureAwait(false);
                     try
                     {
                         Common.LogDebug($"Search summary: persistentCacheHits={PersistentCacheHits}, inMemoryHits={InMemoryCacheHits}, pageFetches={PageFetches}");
                     }
                     catch { }
                 }
-                return search;
+                return (search, outcomeStatus);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return (new List<HltbDataUser>(), ApiSearchOutcomeStatus.Canceled);
             }
             catch (Exception ex)
             {
                 Common.LogError(ex, false, true, PluginDatabase.PluginName);
-                return new List<HltbDataUser>();
+                return (new List<HltbDataUser>(), ApiSearchOutcomeStatus.Error);
             }
         }
 
@@ -2792,9 +2877,26 @@ namespace HowLongToBeat.Services
         /// </summary>
         /// <param name="name">Game name to search for.</param>
         /// <param name="platform">Optional platform filter.</param>
+        /// <param name="includeExtendedTimes">When true, fetches page details for top candidates.</param>
         /// <returns>Returns a list of <see cref="HltbSearch"/> with match percentages.</returns>
         public async Task<List<HltbSearch>> SearchTwoMethod(string name, string platform = "", bool includeExtendedTimes = false)
         {
+            HltbSearchBatchResult batchResult = await SearchTwoMethodWithStatusAsync(name, platform, includeExtendedTimes, CancellationToken.None).ConfigureAwait(false);
+            return batchResult.Results;
+        }
+
+        /// <summary>
+        /// Performs normalized and original-name searches while reporting HTTP 429 rate limits, Client Challenges, and cancellation.
+        /// </summary>
+        /// <param name="name">Game name to search for.</param>
+        /// <param name="platform">Optional platform filter.</param>
+        /// <param name="includeExtendedTimes">When true, fetches page details for top candidates.</param>
+        /// <param name="cancellationToken">Caller cancellation token.</param>
+        /// <returns>Merged results and terminal failure flags.</returns>
+        internal async Task<HltbSearchBatchResult> SearchTwoMethodWithStatusAsync(string name, string platform = "", bool includeExtendedTimes = false, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            HltbSearchBatchResult batchResult = new HltbSearchBatchResult();
+
             // Apply manual aliases (exact normalized match) to support paired releases (e.g. Pokemon versions).
             try
             {
@@ -2818,17 +2920,58 @@ namespace HowLongToBeat.Services
             {
                 if (!string.IsNullOrEmpty(normalized) && !normalized.Equals(name, StringComparison.Ordinal))
                 {
-                    var t1 = Search(name, platform);
-                    var t2 = Search(normalized, platform);
-                    await Task.WhenAll(t1, t2).ConfigureAwait(false);
-                    dataSearch = t1.Result ?? new List<HltbDataUser>();
-                    dataSearchNormalized = t2.Result ?? new List<HltbDataUser>();
+                    if (IsSearchBackoffActive())
+                    {
+                        // Run sequentially during/right after backoff to avoid consuming double quota or spamming 429s.
+                        var r1 = await SearchWithOutcomeAsync(name, platform, cancellationToken).ConfigureAwait(false);
+                        dataSearch = r1.Items ?? new List<HltbDataUser>();
+                        if (r1.Status == ApiSearchOutcomeStatus.RateLimited)
+                        {
+                            batchResult.RateLimited = true;
+                        }
+                        else if (r1.Status == ApiSearchOutcomeStatus.ClientChallenge)
+                        {
+                            batchResult.ClientChallenge = true;
+                        }
+                        else if (r1.Status == ApiSearchOutcomeStatus.Canceled)
+                        {
+                            batchResult.Canceled = true;
+                        }
+                        else
+                        {
+                            var r2 = await SearchWithOutcomeAsync(normalized, platform, cancellationToken).ConfigureAwait(false);
+                            dataSearchNormalized = r2.Items ?? new List<HltbDataUser>();
+                            batchResult.RateLimited = r2.Status == ApiSearchOutcomeStatus.RateLimited;
+                            batchResult.ClientChallenge = r2.Status == ApiSearchOutcomeStatus.ClientChallenge;
+                            batchResult.Canceled = r2.Status == ApiSearchOutcomeStatus.Canceled;
+                        }
+                    }
+                    else
+                    {
+                        var t1 = SearchWithOutcomeAsync(name, platform, cancellationToken);
+                        var t2 = SearchWithOutcomeAsync(normalized, platform, cancellationToken);
+                        await Task.WhenAll(t1, t2).ConfigureAwait(false);
+                        dataSearch = t1.Result.Items ?? new List<HltbDataUser>();
+                        dataSearchNormalized = t2.Result.Items ?? new List<HltbDataUser>();
+                        batchResult.RateLimited = t1.Result.Status == ApiSearchOutcomeStatus.RateLimited || t2.Result.Status == ApiSearchOutcomeStatus.RateLimited;
+                        batchResult.ClientChallenge = t1.Result.Status == ApiSearchOutcomeStatus.ClientChallenge || t2.Result.Status == ApiSearchOutcomeStatus.ClientChallenge;
+                        batchResult.Canceled = t1.Result.Status == ApiSearchOutcomeStatus.Canceled || t2.Result.Status == ApiSearchOutcomeStatus.Canceled;
+                    }
                 }
                 else
                 {
-                    dataSearch = await Search(name, platform);
+                    var r1 = await SearchWithOutcomeAsync(name, platform, cancellationToken).ConfigureAwait(false);
+                    dataSearch = r1.Items ?? new List<HltbDataUser>();
                     dataSearchNormalized = new List<HltbDataUser>();
+                    batchResult.RateLimited = r1.Status == ApiSearchOutcomeStatus.RateLimited;
+                    batchResult.ClientChallenge = r1.Status == ApiSearchOutcomeStatus.ClientChallenge;
+                    batchResult.Canceled = r1.Status == ApiSearchOutcomeStatus.Canceled;
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                batchResult.Canceled = true;
+                return batchResult;
             }
             catch (Exception ex)
             {
@@ -2837,9 +2980,17 @@ namespace HowLongToBeat.Services
                 dataSearchNormalized = dataSearchNormalized ?? new List<HltbDataUser>();
             }
 
+            dataSearchNormalized = dataSearchNormalized ?? new List<HltbDataUser>();
+
             var dataSearchFinal = new List<HltbDataUser>();
-            if (dataSearch != null) dataSearchFinal.AddRange(dataSearch);
-            if (dataSearchNormalized != null) dataSearchFinal.AddRange(dataSearchNormalized);
+            if (dataSearch != null)
+            {
+                dataSearchFinal.AddRange(dataSearch);
+            }
+            if (dataSearchNormalized != null)
+            {
+                dataSearchFinal.AddRange(dataSearchNormalized);
+            }
 
             dataSearchFinal = dataSearchFinal.GroupBy(x => x.Id).Select(x => x.First()).ToList();
 
@@ -2854,7 +3005,7 @@ namespace HowLongToBeat.Services
                 .OrderByDescending(x => x.MatchPercent)
                 .ToList();
 
-            if (includeExtendedTimes)
+            if (includeExtendedTimes && !batchResult.RateLimited && !batchResult.ClientChallenge && !batchResult.Canceled)
             {
                 try
                 {
@@ -2870,7 +3021,7 @@ namespace HowLongToBeat.Services
                         try
                         {
                             int target = ConcurrencyController?.TargetConcurrency ?? MaxParallelGameDataDownloads;
-                            await AdjustSemaphoreLimit(DynamicSemaphore, () => CurrentSemaphoreLimit, l => CurrentSemaphoreLimit = l, target, ConcurrencySync, "SearchTwoMethod+Details");
+                            await AdjustSemaphoreLimit(DynamicSemaphore, () => CurrentSemaphoreLimit, l => CurrentSemaphoreLimit = l, target, ConcurrencySync, "SearchTwoMethod+Details", cancellationToken).ConfigureAwait(false);
                         }
                         catch { }
 
@@ -2879,18 +3030,19 @@ namespace HowLongToBeat.Services
                             bool acquiredGameSemaphore = false;
                             try
                             {
-                                var acquired = await DynamicSemaphore.WaitAsync(TimeSpan.FromSeconds(10));
+                                var acquired = await DynamicSemaphore.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
                                 if (!acquired)
                                 {
                                     return;
                                 }
                                 acquiredGameSemaphore = true;
 
-                                using (var ctsGame = new CancellationTokenSource(GameDataDownloadTimeoutMs))
+                                using (var ctsGame = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                                 {
+                                    ctsGame.CancelAfter(GameDataDownloadTimeoutMs);
                                     try
                                     {
-                                        var details = await GetGameData(x.Id, ctsGame.Token);
+                                        var details = await GetGameData(x.Id, ctsGame.Token).ConfigureAwait(false);
                                         if (details != null)
                                         {
                                             x.GameHltbData = details;
@@ -2925,7 +3077,193 @@ namespace HowLongToBeat.Services
                 }
             }
 
-            return results;
+            batchResult.Results = results;
+            return batchResult;
+        }
+
+        /// <summary>
+        /// Parses an HTTP <c>Retry-After</c> header (delta-seconds or HTTP-date) and clamps it to <c>[1, maxSeconds]</c>.
+        /// Returns <paramref name="defaultSeconds"/> when the header is missing, invalid, or in the past.
+        /// </summary>
+        internal static int ParseRetryAfterSeconds(string retryAfterHeader, int defaultSeconds, int maxSeconds, DateTime utcNow)
+        {
+            int safeDefault = Math.Max(1, Math.Min(maxSeconds, defaultSeconds));
+            if (string.IsNullOrWhiteSpace(retryAfterHeader))
+            {
+                return safeDefault;
+            }
+
+            string trimmed = retryAfterHeader.Trim();
+            if (int.TryParse(trimmed, out int parsedSeconds))
+            {
+                if (parsedSeconds <= 0)
+                {
+                    return 1;
+                }
+
+                return Math.Min(maxSeconds, parsedSeconds);
+            }
+
+            if (DateTimeOffset.TryParse(trimmed, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out DateTimeOffset retryAt))
+            {
+                double deltaSeconds = Math.Ceiling((retryAt.UtcDateTime - utcNow).TotalSeconds);
+                if (deltaSeconds <= 0)
+                {
+                    return 1;
+                }
+
+                return (int)Math.Min(maxSeconds, deltaSeconds);
+            }
+
+            return safeDefault;
+        }
+
+        /// <summary>
+        /// Computes the search backoff delay in seconds using <c>Retry-After</c> when present,
+        /// or progressive backoff (30s, 60s, 120s capped) otherwise.
+        /// </summary>
+        internal static int ComputeSearchBackoffSeconds(string retryAfterHeader, int consecutive429Count, DateTime utcNow)
+        {
+            int exponent = Math.Max(0, Math.Min(2, consecutive429Count - 1));
+            int progressiveDefault = Math.Min(MaxSearchBackoffSeconds, DefaultSearchBackoffSeconds * (1 << exponent));
+            return ParseRetryAfterSeconds(retryAfterHeader, progressiveDefault, MaxSearchBackoffSeconds, utcNow);
+        }
+
+        /// <summary>
+        /// Determines whether an <see cref="ApiSearch"/> response is safe to store in <see cref="SearchCache"/>.
+        /// Error responses (including HTTP 429, network failures, and Client Challenges) must never be cached.
+        /// </summary>
+        internal static bool ShouldCacheSearchResult(int statusCode, bool isChallenge, SearchResult searchResult)
+        {
+            return statusCode >= 200 && statusCode < 300 && !isChallenge && searchResult != null && searchResult.Data != null;
+        }
+
+        /// <summary>
+        /// Returns the remaining global search backoff duration, or <see cref="TimeSpan.Zero"/> if no pause is active.
+        /// </summary>
+        internal TimeSpan GetSearchBackoffRemaining()
+        {
+            lock (BackoffSync)
+            {
+                TimeSpan remaining = SearchBackoffUntil - DateTime.UtcNow;
+                return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+            }
+        }
+
+        /// <summary>
+        /// Returns true when a global HTTP 429 search backoff pause is currently active.
+        /// </summary>
+        internal bool IsSearchBackoffActive()
+        {
+            return GetSearchBackoffRemaining() > TimeSpan.Zero;
+        }
+
+        /// <summary>
+        /// Records an HTTP 429 response, lowers search concurrency,
+        /// and extends the global pause on both search calls and <see cref="httpRateLimiter"/>.
+        /// Concurrent 429 responses within the same active pause window do not inflate the consecutive counter.
+        /// </summary>
+        private int RegisterSearch429Backoff(string name, string retryAfterHeader)
+        {
+            DateTime nowUtc = DateTime.UtcNow;
+            DateTime untilUtc;
+            int backoffSeconds;
+            int newLimit;
+            int consecutiveCount;
+
+            lock (BackoffSync)
+            {
+                bool alreadyPaused = nowUtc < SearchBackoffUntil;
+                if (!alreadyPaused)
+                {
+                    _consecutiveSearch429Count++;
+                }
+
+                consecutiveCount = Math.Max(1, _consecutiveSearch429Count);
+                backoffSeconds = ComputeSearchBackoffSeconds(retryAfterHeader, consecutiveCount, nowUtc);
+                DateTime candidateUntilUtc = nowUtc.AddSeconds(backoffSeconds);
+
+                // Never shorten an active longer backoff window.
+                untilUtc = candidateUntilUtc > SearchBackoffUntil ? candidateUntilUtc : SearchBackoffUntil;
+                SearchBackoffUntil = untilUtc;
+
+                int baseLimit;
+                lock (SearchConcurrencySync)
+                {
+                    baseLimit = CurrentSearchLimit > 0 ? CurrentSearchLimit : MaxParallelSearches;
+                }
+
+                newLimit = Math.Max(1, baseLimit / 2);
+                if (SearchBackoffLimit == 0 || newLimit < SearchBackoffLimit)
+                {
+                    SearchBackoffLimit = newLimit;
+                }
+                else
+                {
+                    newLimit = SearchBackoffLimit;
+                }
+            }
+
+            httpRateLimiter?.PauseUntil(untilUtc);
+
+            string localUntil = untilUtc.ToLocalTime().ToString("HH:mm:ss");
+            int effectiveSeconds = Math.Max(1, (int)Math.Ceiling((untilUtc - nowUtc).TotalSeconds));
+            Logger.Warn($"[HowLongToBeat][ApiSearch] HTTP 429 for '{SafeStr(name)}' consecutive={consecutiveCount} retryAfter='{SafeStr(retryAfterHeader)}' pause={effectiveSeconds}s limit={newLimit} untilLocal={localUntil} untilUtc={untilUtc:HH:mm:ss}Z");
+
+            return newLimit;
+        }
+
+        /// <summary>
+        /// Resets consecutive HTTP 429 tracking after a successful search response received outside an active pause window.
+        /// </summary>
+        private void ResetSearchBackoffOnSuccess()
+        {
+            lock (BackoffSync)
+            {
+                if (_consecutiveSearch429Count > 0 && DateTime.UtcNow >= SearchBackoffUntil)
+                {
+                    _consecutiveSearch429Count = 0;
+                    Common.LogDebug("[HowLongToBeat][ApiSearch] HTTP 2xx received; consecutive 429 counter reset");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Waits asynchronously until any active global HTTP 429 backoff window has expired.
+        /// Respects <paramref name="cancellationToken"/> for immediate cancellation during bulk downloads.
+        /// </summary>
+        private async Task WaitForSearchBackoffAsync(string name, CancellationToken cancellationToken)
+        {
+            bool loggedWait = false;
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                DateTime untilUtc;
+                TimeSpan remaining;
+                lock (BackoffSync)
+                {
+                    untilUtc = SearchBackoffUntil;
+                    remaining = untilUtc - DateTime.UtcNow;
+                }
+
+                if (remaining <= TimeSpan.Zero)
+                {
+                    if (loggedWait)
+                    {
+                        Common.LogDebug($"[HowLongToBeat][ApiSearch] Backoff wait completed for '{SafeStr(name)}'");
+                    }
+                    return;
+                }
+
+                if (!loggedWait)
+                {
+                    loggedWait = true;
+                    Logger.Info($"[HowLongToBeat][ApiSearch] Pausing {(int)Math.Ceiling(remaining.TotalSeconds)}s for HTTP 429 backoff before searching '{SafeStr(name)}' (untilLocal={untilUtc.ToLocalTime():HH:mm:ss})");
+                }
+
+                await Task.Delay(remaining, cancellationToken).ConfigureAwait(false);
+            }
         }
 
         /// <summary>
@@ -2934,7 +3272,20 @@ namespace HowLongToBeat.Services
         /// <param name="name">Game name to search for.</param>
         /// <param name="platform">Optional platform filter.</param>
         /// <returns>Returns a <see cref="SearchResult"/> object.</returns>
-        private async Task<SearchResult> ApiSearch(string name, string platform = "")
+        private async Task<SearchResult> ApiSearch(string name, string platform = "", CancellationToken cancellationToken = default(CancellationToken))
+        {
+            ApiSearchOutcome outcome = await ApiSearchCoreAsync(name, platform, cancellationToken).ConfigureAwait(false);
+            return outcome?.Result;
+        }
+
+        /// <summary>
+        /// Executes an API search with global HTTP 429 pause, bounded retry, and strict cache exclusion on failures.
+        /// </summary>
+        /// <param name="name">Game name to search for.</param>
+        /// <param name="platform">Optional platform filter.</param>
+        /// <param name="cancellationToken">Caller cancellation token.</param>
+        /// <returns>Structured outcome indicating success, empty results, rate limit, challenge, error, or cancellation.</returns>
+        private async Task<ApiSearchOutcome> ApiSearchCoreAsync(string name, string platform = "", CancellationToken cancellationToken = default(CancellationToken))
         {
             try { EnsureMonitoringStarted(); } catch { }
             int GetSearchTarget()
@@ -2963,8 +3314,33 @@ namespace HowLongToBeat.Services
                 if (SearchCache.TryGetValue(cacheKey, out SearchResult cachedResult))
                 {
                     try { Common.LogDebug($"ApiSearch cache hit for '{name}' platform='" + platform + "'"); } catch { }
-                    return cachedResult;
+                    bool hasItems = cachedResult?.Data != null && cachedResult.Data.Count > 0;
+                    return new ApiSearchOutcome
+                    {
+                        Result = cachedResult,
+                        Status = hasItems ? ApiSearchOutcomeStatus.Success : ApiSearchOutcomeStatus.Empty,
+                        HttpStatusCode = 200
+                    };
                 }
+
+                await WaitForSearchBackoffAsync(name, cancellationToken).ConfigureAwait(false);
+
+                bool tokenReused = !string.IsNullOrEmpty(CachedAuthToken) && DateTime.UtcNow < CachedAuthTokenExpiry;
+                Tuple<Dictionary<string, string>, string> authResolution = await ResolveSearchAuthHeadersAsync(name).ConfigureAwait(false);
+                if (authResolution == null)
+                {
+                    try { Logger.Warn($"ApiSearch: auth unavailable for '{name}'; search aborted"); } catch { }
+                    return new ApiSearchOutcome
+                    {
+                        Result = null,
+                        Status = ApiSearchOutcomeStatus.Error,
+                        HttpStatusCode = 0
+                    };
+                }
+
+                Dictionary<string, string> headerParts = authResolution.Item1;
+                string searchUrl = authResolution.Item2;
+                Common.LogDebug($"ApiSearch: POST endpoint='{searchUrl}' game='{name}' platform='{platform}'");
 
                 List<HttpHeader> httpHeaders = new List<HttpHeader>
                 {
@@ -2979,20 +3355,8 @@ namespace HowLongToBeat.Services
                     SearchOptions = new SearchOptions { Games = new Games { Platform = platform } }
                 };
 
-                SearchResult searchResult = null;
                 string baseJson = Serialization.ToJson(searchParam);
                 var dict = Serialization.FromJson<Dictionary<string, object>>(baseJson);
-                bool tokenReused = !string.IsNullOrEmpty(CachedAuthToken) && DateTime.UtcNow < CachedAuthTokenExpiry;
-                Tuple<Dictionary<string, string>, string> authResolution = await ResolveSearchAuthHeadersAsync(name).ConfigureAwait(false);
-                if (authResolution == null)
-                {
-                    try { Logger.Warn($"ApiSearch: auth unavailable for '{name}'; search aborted"); } catch { }
-                    return null;
-                }
-
-                Dictionary<string, string> headerParts = authResolution.Item1;
-                string searchUrl = authResolution.Item2;
-                Common.LogDebug($"ApiSearch: POST endpoint='{searchUrl}' game='{name}' platform='{platform}'");
                 string token = headerParts.TryGetValue("Token", out string tokenValue) ? tokenValue : null;
                 string hpKey = headerParts.TryGetValue("Hpkey", out string hpKeyValue) ? hpKeyValue : null;
                 string hpVal = headerParts.TryGetValue("Hpval", out string hpValValue) ? hpValValue : null;
@@ -3010,242 +3374,278 @@ namespace HowLongToBeat.Services
 
                 string serializedBody = Serialization.ToJson(dict);
 
-                bool acquired = false;
-                try
+                for (int attempt = 0; attempt <= MaxSearch429Retries; attempt++)
                 {
-                    try
-                    {
-                        try
-                        {
-                            int target = GetSearchTarget();
-                            await AdjustSemaphoreLimit(SearchSemaphore, () => CurrentSearchLimit, l => CurrentSearchLimit = l, target, SearchConcurrencySync, "ApiSearch+Initial");
-                        }
-                        catch { }
+                    cancellationToken.ThrowIfCancellationRequested();
 
-                        try
-                        {
-                            int targetLog = GetSearchTarget();
-                            int availableLog = SearchSemaphore?.CurrentCount ?? 0;
-                            int inFlightLog = Math.Max(0, targetLog - availableLog);
-                            Common.LogDebug($"ApiSearch: waiting search semaphore for '{name}' target={targetLog} currentLimit={CurrentSearchLimit} available={availableLog} inFlight={inFlightLog}");
-                        }
-                        catch { }
-                        bool waitOk = true;
-                        if (SearchSemaphore != null)
-                        {
-                            waitOk = await SearchSemaphore.WaitAsync(TimeSpan.FromSeconds(10));
-                        }
-                        if (!waitOk)
-                        {
-                            Logger.Warn($"ApiSearch: timeout waiting search semaphore for '{name}'");
-                            return null;
-                        }
-                        acquired = true;
-                        try
-                        {
-                            int targetLog = GetSearchTarget();
-                            int availableLog = SearchSemaphore?.CurrentCount ?? 0;
-                            int inFlightLog = Math.Max(0, targetLog - availableLog);
-                            Common.LogDebug($"ApiSearch: acquired search semaphore for '{name}' target={targetLog} currentLimit={CurrentSearchLimit} available={availableLog} inFlight={inFlightLog}");
-                        }
-                        catch { }
-                    }
-                    catch (Exception ex)
-                    {
-                        Common.LogError(ex, false, false, PluginDatabase.PluginName);
-                    }
+                    // Pause globally before taking a semaphore slot or starting the per-request HTTP timeout.
+                    await WaitForSearchBackoffAsync(name, cancellationToken).ConfigureAwait(false);
 
-                    var sw = Stopwatch.StartNew();
-                    // Use local helper to avoid dependency on optional CommonPluginsShared submodule.
-                    // Allow the POST to be cancelled/timeout independently of the shared HttpClient timeout by using a bounded CTS.
-                    (string body, int status, string retry) postResult;
-                    using (var postCts = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
-                    {
-                        postResult = await PostJsonWithSharedClientWithStatus(UrlBase + searchUrl, serializedBody, httpHeaders, postCts.Token);
-                    }
-                    sw.Stop();
-                    string json = postResult.body ?? string.Empty;
-                    int statusCode = postResult.status;
-                    string retryAfterHeader = postResult.retry;
-
-                    if (LooksLikeClientChallenge(json) || (statusCode == 200 && !string.IsNullOrEmpty(json) && !LooksLikeJson(json)))
-                    {
-                        try { Logger.Warn($"ApiSearch: Client Challenge or non-JSON body for '{name}' status={statusCode}; retrying POST via WebView"); } catch { }
-                        Common.LogDebug($"ApiSearch: challenge preview='{SafeStr(json)}'");
-                        ClearCachedAuthToken("ApiSearch Client Challenge");
-
-                        string webViewJson = await PostSearchViaWebViewAsync(searchUrl, serializedBody).ConfigureAwait(false);
-                        if (LooksLikeJson(webViewJson) && !LooksLikeClientChallenge(webViewJson))
-                        {
-                            json = webViewJson;
-                            statusCode = 200;
-                            try { Logger.Info($"ApiSearch: WebView POST ok for '{name}'"); } catch { }
-                        }
-                        else
-                        {
-                            try { Logger.Warn($"ApiSearch: still blocked by Client Challenge for '{name}' after WebView POST"); } catch { }
-                            NotifyClientChallengeOnce();
-                            return null;
-                        }
-                    }
-
-                    try
-                    {
-                        if (statusCode == 429)
-                        {
-                            int backoffSeconds = 30;
-                            if (!string.IsNullOrEmpty(retryAfterHeader) && int.TryParse(retryAfterHeader, out int parsedSeconds))
-                            {
-                                backoffSeconds = Math.Max(1, parsedSeconds);
-                            }
-
-                            lock (BackoffSync)
-                            {
-                                int newLimit = Math.Max(1, CurrentSearchLimit / 2);
-                                SearchBackoffLimit = newLimit;
-                                SearchBackoffUntil = DateTime.UtcNow.AddSeconds(backoffSeconds);
-                            }
-
-                            Logger.Warn($"ApiSearch: received 429 for '{name}'. Immediate backoff -> limit={SearchBackoffLimit} until {SearchBackoffUntil:HH:mm:ss}");
-                        }
-                    }
-                    catch { }
-
-                    try
-                    {
-                        try
-                        {
-                            RecentSearchSamples.Enqueue(sw.ElapsedMilliseconds);
-                            while (RecentSearchSamples.Count > RecentSamplesWindow)
-                            {
-                                RecentSearchSamples.TryDequeue(out _);
-                            }
-                        }
-                        catch { }
-
-                        try
-                        {
-                            RecentSearchStatusCodes.Enqueue(statusCode);
-                            while (RecentSearchStatusCodes.Count > RecentStatusWindow)
-                            {
-                                RecentSearchStatusCodes.TryDequeue(out _);
-                            }
-                        }
-                        catch { }
-
-                        Common.LogDebug($"ApiSearch elapsed={sw.ElapsedMilliseconds}ms tokenReused={tokenReused} status={statusCode}");
-                    }
-                    catch { }
-
-                    _ = Serialization.TryFromJson(json, out searchResult);
-
-                    try
-                    {
-                        bool successSample = searchResult != null && searchResult.Data != null && statusCode != 429;
-                        SearchConcurrencyController?.ReportSample(sw.ElapsedMilliseconds, successSample);
-                    }
-                    catch { }
-
+                    bool acquired = false;
                     int postLockPendingConsume = 0;
                     try
                     {
-                        var codes = RecentSearchStatusCodes.ToArray();
-                        if (codes.Length > 0)
+                        try
                         {
-                            int count429 = codes.Count(c => c == 429);
-                            double frac = count429 / (double)codes.Length;
-                            if (count429 >= 3 && frac >= 0.05)
+                            try
                             {
-                                lock (BackoffSync)
-                                {
-                                    if (SearchBackoffLimit == 0 || DateTime.UtcNow >= SearchBackoffUntil)
-                                    {
-                                        int newLimit = Math.Max(1, CurrentSearchLimit / 2);
-                                        SearchBackoffLimit = newLimit;
+                                int target = GetSearchTarget();
+                                await AdjustSemaphoreLimit(SearchSemaphore, () => CurrentSearchLimit, l => CurrentSearchLimit = l, target, SearchConcurrencySync, "ApiSearch+Initial", cancellationToken).ConfigureAwait(false);
+                            }
+                            catch { }
 
-                                        int backoffSeconds = 30;
-                                        try
-                                        {
-                                            if (!string.IsNullOrEmpty(retryAfterHeader) && int.TryParse(retryAfterHeader, out int parsed))
-                                            {
-                                                backoffSeconds = Math.Max(1, parsed);
-                                            }
-                                        }
-                                        catch { }
-                                        SearchBackoffUntil = DateTime.UtcNow.AddSeconds(backoffSeconds);
-                                        Logger.Warn($"ApiSearch: detected elevated 429 rate ({count429}/{codes.Length}). Applying temporary search backoff -> limit={SearchBackoffLimit} until {SearchBackoffUntil:HH:mm:ss}");
-                                        try
-                                        {
-                                            int currentLimitSnapshot;
-                                            lock (SearchConcurrencySync)
-                                            {
-                                                currentLimitSnapshot = CurrentSearchLimit;
-                                            }
-                                            int diff = SearchBackoffLimit - currentLimitSnapshot;
-                                            if (diff > 0)
-                                            {
-                                                try { SearchSemaphore.Release(diff); } catch { }
-                                                lock (SearchConcurrencySync)
-                                                {
-                                                    CurrentSearchLimit = SearchBackoffLimit;
-                                                }
-                                            }
-                                            else if (diff < 0)
-                                            {
-                                                postLockPendingConsume = -diff;
-                                            }
-                                        }
-                                        catch { }
-                                    }
+                            try
+                            {
+                                int targetLog = GetSearchTarget();
+                                int availableLog = SearchSemaphore?.CurrentCount ?? 0;
+                                int inFlightLog = Math.Max(0, targetLog - availableLog);
+                                Common.LogDebug($"ApiSearch: waiting search semaphore for '{name}' target={targetLog} currentLimit={CurrentSearchLimit} available={availableLog} inFlight={inFlightLog} attempt={attempt + 1}");
+                            }
+                            catch { }
+
+                            bool waitOk = true;
+                            if (SearchSemaphore != null)
+                            {
+                                waitOk = await SearchSemaphore.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
+                            }
+                            if (!waitOk)
+                            {
+                                Logger.Warn($"ApiSearch: timeout waiting search semaphore for '{name}'");
+                                return new ApiSearchOutcome
+                                {
+                                    Result = null,
+                                    Status = ApiSearchOutcomeStatus.Error,
+                                    HttpStatusCode = 0
+                                };
+                            }
+                            acquired = true;
+                            try
+                            {
+                                int targetLog = GetSearchTarget();
+                                int availableLog = SearchSemaphore?.CurrentCount ?? 0;
+                                int inFlightLog = Math.Max(0, targetLog - availableLog);
+                                Common.LogDebug($"ApiSearch: acquired search semaphore for '{name}' target={targetLog} currentLimit={CurrentSearchLimit} available={availableLog} inFlight={inFlightLog} attempt={attempt + 1}");
+                            }
+                            catch { }
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            Common.LogError(ex, false, false, PluginDatabase.PluginName);
+                        }
+
+                        // Wait for the global HTTP token bucket before starting the 30s per-request HTTP timeout.
+                        await WaitForHttpRateLimitAsync("POST shared json", UrlBase + searchUrl, cancellationToken).ConfigureAwait(false);
+
+                        var sw = Stopwatch.StartNew();
+                        (string body, int status, string retry) postResult;
+                        try
+                        {
+                            using (var postCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                            {
+                                postCts.CancelAfter(TimeSpan.FromSeconds(30));
+                                postResult = await PostJsonWithSharedClientWithStatus(UrlBase + searchUrl, serializedBody, httpHeaders, postCts.Token, skipRateLimitWait: true).ConfigureAwait(false);
+                            }
+                        }
+                        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                        {
+                            Logger.Warn($"[HowLongToBeat][ApiSearch] HTTP POST timed out after 30s for '{SafeStr(name)}' attempt={attempt + 1}");
+                            return new ApiSearchOutcome
+                            {
+                                Result = null,
+                                Status = ApiSearchOutcomeStatus.Error,
+                                HttpStatusCode = 0
+                            };
+                        }
+                        sw.Stop();
+                        string json = postResult.body ?? string.Empty;
+                        int statusCode = postResult.status;
+                        string retryAfterHeader = postResult.retry;
+                        bool isChallengeUnresolved = false;
+
+                        if (statusCode == 429)
+                        {
+                            int backoffLimit = RegisterSearch429Backoff(name, retryAfterHeader);
+                            lock (SearchConcurrencySync)
+                            {
+                                int diff = backoffLimit - CurrentSearchLimit;
+                                if (diff < 0)
+                                {
+                                    postLockPendingConsume = -diff;
                                 }
                             }
                         }
-                    }
-                    catch { }
-
-                    try
-                    {
-                        if (postLockPendingConsume > 0)
+                        else if (LooksLikeClientChallenge(json) || (statusCode == 200 && !string.IsNullOrEmpty(json) && !LooksLikeJson(json)))
                         {
-                            int backoffSnapshot;
-                            lock (BackoffSync)
+                            try { Logger.Warn($"ApiSearch: Client Challenge or non-JSON body for '{name}' status={statusCode}; retrying POST via WebView"); } catch { }
+                            Common.LogDebug($"ApiSearch: challenge preview='{SafeStr(json)}'");
+                            ClearCachedAuthToken("ApiSearch Client Challenge");
+
+                            string webViewJson = await PostSearchViaWebViewAsync(searchUrl, serializedBody).ConfigureAwait(false);
+                            if (LooksLikeJson(webViewJson) && !LooksLikeClientChallenge(webViewJson))
                             {
-                                backoffSnapshot = SearchBackoffLimit;
+                                json = webViewJson;
+                                statusCode = 200;
+                                try { Logger.Info($"ApiSearch: WebView POST ok for '{name}'"); } catch { }
                             }
-
-                            await AdjustSemaphoreLimit(SearchSemaphore, () => CurrentSearchLimit, l => CurrentSearchLimit = l, backoffSnapshot, SearchConcurrencySync, "ApiSearch+PostBackoff");
+                            else
+                            {
+                                isChallengeUnresolved = true;
+                                try { Logger.Warn($"ApiSearch: still blocked by Client Challenge for '{name}' after WebView POST"); } catch { }
+                                NotifyClientChallengeOnce();
+                                return new ApiSearchOutcome
+                                {
+                                    Result = null,
+                                    Status = ApiSearchOutcomeStatus.ClientChallenge,
+                                    HttpStatusCode = statusCode
+                                };
+                            }
                         }
-                    }
-                    catch { }
 
-                    try
-                    {
-                        if (searchResult != null)
-                        {
-                            SearchCache.TryAdd(cacheKey, searchResult);
-                        }
-                    }
-                    catch { }
-
-                    return searchResult;
-                }
-                finally
-                {
-                    if (acquired)
-                    {
                         try
                         {
-                            SearchSemaphore.Release();
-                            Common.LogDebug($"ApiSearch: released search semaphore for '{name}'");
+                            try
+                            {
+                                RecentSearchSamples.Enqueue(sw.ElapsedMilliseconds);
+                                while (RecentSearchSamples.Count > RecentSamplesWindow)
+                                {
+                                    RecentSearchSamples.TryDequeue(out _);
+                                }
+                            }
+                            catch { }
+
+                            try
+                            {
+                                RecentSearchStatusCodes.Enqueue(statusCode);
+                                while (RecentSearchStatusCodes.Count > RecentStatusWindow)
+                                {
+                                    RecentSearchStatusCodes.TryDequeue(out _);
+                                }
+                            }
+                            catch { }
+
+                            Common.LogDebug($"ApiSearch elapsed={sw.ElapsedMilliseconds}ms tokenReused={tokenReused} status={statusCode} attempt={attempt + 1}");
                         }
                         catch { }
+
+                        SearchResult searchResult = null;
+                        bool parsedOk = false;
+                        if (statusCode >= 200 && statusCode < 300)
+                        {
+                            ResetSearchBackoffOnSuccess();
+                            parsedOk = Serialization.TryFromJson(json, out searchResult);
+                        }
+
+                        try
+                        {
+                            bool successSample = parsedOk && searchResult != null && searchResult.Data != null && statusCode != 429;
+                            SearchConcurrencyController?.ReportSample(sw.ElapsedMilliseconds, successSample);
+                        }
+                        catch { }
+
+                        if (statusCode == 429)
+                        {
+                            if (attempt < MaxSearch429Retries && !cancellationToken.IsCancellationRequested)
+                            {
+                                Logger.Warn($"[HowLongToBeat][ApiSearch] Retrying '{SafeStr(name)}' after HTTP 429 backoff (retry {attempt + 1}/{MaxSearch429Retries})");
+                                continue;
+                            }
+
+                            Logger.Warn($"[HowLongToBeat][ApiSearch] Exhausted {MaxSearch429Retries} HTTP 429 retries for '{SafeStr(name)}'; result will not be cached");
+                            return new ApiSearchOutcome
+                            {
+                                Result = null,
+                                Status = ApiSearchOutcomeStatus.RateLimited,
+                                HttpStatusCode = 429
+                            };
+                        }
+
+                        if (ShouldCacheSearchResult(statusCode, isChallengeUnresolved, searchResult))
+                        {
+                            try
+                            {
+                                SearchCache.TryAdd(cacheKey, searchResult);
+                            }
+                            catch { }
+
+                            bool hasItems = searchResult.Data != null && searchResult.Data.Count > 0;
+                            return new ApiSearchOutcome
+                            {
+                                Result = searchResult,
+                                Status = hasItems ? ApiSearchOutcomeStatus.Success : ApiSearchOutcomeStatus.Empty,
+                                HttpStatusCode = statusCode
+                            };
+                        }
+
+                        Common.LogDebug($"[HowLongToBeat][ApiSearch] Not caching non-success/empty response for '{SafeStr(name)}' status={statusCode} challenge={isChallengeUnresolved}");
+                        return new ApiSearchOutcome
+                        {
+                            Result = null,
+                            Status = ApiSearchOutcomeStatus.Error,
+                            HttpStatusCode = statusCode
+                        };
+                    }
+                    finally
+                    {
+                        if (acquired)
+                        {
+                            try
+                            {
+                                SearchSemaphore.Release();
+                                Common.LogDebug($"ApiSearch: released search semaphore for '{name}'");
+                            }
+                            catch { }
+                        }
+
+                        if (postLockPendingConsume > 0)
+                        {
+                            try
+                            {
+                                int backoffSnapshot;
+                                lock (BackoffSync)
+                                {
+                                    backoffSnapshot = SearchBackoffLimit;
+                                }
+
+                                if (backoffSnapshot > 0)
+                                {
+                                    await AdjustSemaphoreLimit(SearchSemaphore, () => CurrentSearchLimit, l => CurrentSearchLimit = l, backoffSnapshot, SearchConcurrencySync, "ApiSearch+PostBackoff", cancellationToken).ConfigureAwait(false);
+                                }
+                            }
+                            catch { }
+                        }
                     }
                 }
+
+                return new ApiSearchOutcome
+                {
+                    Result = null,
+                    Status = ApiSearchOutcomeStatus.RateLimited,
+                    HttpStatusCode = 429
+                };
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                Common.LogDebug($"[HowLongToBeat][ApiSearch] Canceled while searching '{SafeStr(name)}'");
+                return new ApiSearchOutcome
+                {
+                    Result = null,
+                    Status = ApiSearchOutcomeStatus.Canceled,
+                    HttpStatusCode = 0
+                };
             }
             catch (Exception ex)
             {
                 Common.LogError(ex, false, true, PluginDatabase.PluginName);
-                return null;
+                return new ApiSearchOutcome
+                {
+                    Result = null,
+                    Status = ApiSearchOutcomeStatus.Error,
+                    HttpStatusCode = 0
+                };
             }
         }
 
@@ -3301,8 +3701,22 @@ namespace HowLongToBeat.Services
             return null;
         }
 
+        /// <summary>
+        /// Searches automatically for the best matching HowLongToBeat entry for a game.
+        /// </summary>
         public HltbDataUser SearchDataAuto(string gameName, string platform = "")
         {
+            return SearchDataAuto(gameName, platform, CancellationToken.None, out _, out _, out _);
+        }
+
+        /// <summary>
+        /// Searches automatically for the best matching HowLongToBeat entry while reporting HTTP 429 rate limits, Client Challenges, and timeouts.
+        /// </summary>
+        internal HltbDataUser SearchDataAuto(string gameName, string platform, CancellationToken cancellationToken, out bool rateLimited, out bool clientChallenge, out bool timedOut)
+        {
+            rateLimited = false;
+            clientChallenge = false;
+            timedOut = false;
             string traceId = null;
             try
             {
@@ -3339,19 +3753,24 @@ namespace HowLongToBeat.Services
                 }
 
                 List<HltbSearch> results = null;
+                HltbSearchBatchResult batchResult = null;
                 bool gotResults = false;
+                int searchTimeoutMs = 15000 + MaxSearch429WaitBudgetMs;
                 try
                 {
-                    // 1) First pass: fast search (no details fetch)
-                    gotResults = TaskHelpers.TryRunSyncWithTimeout(() => SearchTwoMethod(gameName, platform), out results, 15000, Logger);
-                    if (!gotResults)
-                    {
-                        if (Common.IsVerboseLoggingEffective)
-                        {
-                            try { Logger.Warn($"SearchDataAuto[{traceId}]: SearchTwoMethod timed out after 15000ms; retrying once"); } catch { }
-                        }
+                    // First pass: fast search (no details fetch). Budget covers bounded HTTP 429 backoff waits; per-request HTTP timeout remains 30s.
+                    gotResults = TaskHelpers.TryRunSyncWithTimeout(
+                        ct => SearchTwoMethodWithStatusAsync(gameName, platform, false, ct),
+                        out batchResult,
+                        searchTimeoutMs,
+                        cancellationToken,
+                        Logger);
 
-                        gotResults = TaskHelpers.TryRunSyncWithTimeout(() => SearchTwoMethod(gameName, platform), out results, 30000, Logger);
+                    if (batchResult != null)
+                    {
+                        rateLimited = batchResult.RateLimited;
+                        clientChallenge = batchResult.ClientChallenge;
+                        results = batchResult.Results;
                     }
                 }
                 catch (Exception ex)
@@ -3363,11 +3782,22 @@ namespace HowLongToBeat.Services
                     results = null;
                 }
 
+                if (clientChallenge || rateLimited)
+                {
+                    Common.LogDebug($"SearchDataAuto[{traceId}]: aborted due to rateLimited={rateLimited} clientChallenge={clientChallenge} for '{SafeStr(gameName)}'");
+                    return null;
+                }
+
                 if (!gotResults)
                 {
-                    if (Common.IsVerboseLoggingEffective)
+                    timedOut = !cancellationToken.IsCancellationRequested;
+                    if (timedOut)
                     {
-                        try { Common.LogDebug($"SearchDataAuto[{traceId}]: no results (timeout)"); } catch { }
+                        Logger.Warn($"SearchDataAuto[{traceId}]: SearchTwoMethod timed out after {searchTimeoutMs}ms for '{SafeStr(gameName)}'");
+                    }
+                    else if (Common.IsVerboseLoggingEffective)
+                    {
+                        try { Common.LogDebug($"SearchDataAuto[{traceId}]: no results (canceled)"); } catch { }
                     }
                     return null;
                 }
@@ -5153,7 +5583,7 @@ namespace HowLongToBeat.Services
         /// Posts JSON payload using shared HttpClient and returns tuple (responseBody, statusCode, retryAfterHeader).
         /// This is a local replacement for CommonPluginsShared.Web.PostJsonWithSharedClientWithStatus when the submodule isn't available.
         /// </summary>
-        private async Task<(string body, int status, string retry)> PostJsonWithSharedClientWithStatus(string url, string payload, List<HttpHeader> headers = null, CancellationToken cancellationToken = default)
+        private async Task<(string body, int status, string retry)> PostJsonWithSharedClientWithStatus(string url, string payload, List<HttpHeader> headers = null, CancellationToken cancellationToken = default, bool skipRateLimitWait = false)
         {
             try
             {
@@ -5177,7 +5607,10 @@ namespace HowLongToBeat.Services
                         }
                     }
 
-                    await WaitForHttpRateLimitAsync("POST shared json", url, cancellationToken).ConfigureAwait(false);
+                    if (!skipRateLimitWait)
+                    {
+                        await WaitForHttpRateLimitAsync("POST shared json", url, cancellationToken).ConfigureAwait(false);
+                    }
                     using (var resp = await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false))
                     {
                         int status = (int)resp.StatusCode;
@@ -5202,6 +5635,10 @@ namespace HowLongToBeat.Services
                         return (body, status, retry);
                     }
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
