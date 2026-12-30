@@ -1,4 +1,5 @@
-﻿using CommonPluginsShared.Controls;
+﻿using CommonPluginsShared;
+using CommonPluginsShared.Controls;
 using HowLongToBeat.Views;
 using Playnite.SDK;
 using Playnite.SDK.Plugins;
@@ -25,14 +26,14 @@ namespace HowLongToBeat.Services
             };
             Opened = () =>
             {
-                if (plugin.SidebarItemControl == null)
-                {
-                    plugin.SidebarItemControl = new SidebarItemControl();
-                    plugin.SidebarItemControl.SetTitle(ResourceProvider.GetString("LOCHowLongToBeat"));
-                    plugin.SidebarItemControl.AddContent(new HowLongToBeatUserView(plugin));
-                }
+                SidebarItemControl sidebarItemControl = new SidebarItemControl();
+                sidebarItemControl.SetTitle(ResourceProvider.GetString("LOCHowLongToBeat"));
+                sidebarItemControl.SetContentVerticalScrollBarVisibility(ScrollBarVisibility.Disabled);
+                sidebarItemControl.AddContent(new HowLongToBeatUserView(plugin));
+                plugin.SidebarItemControl = sidebarItemControl;
 
-                return plugin.SidebarItemControl;
+                Common.LogDebug("[Sidebar][open] recreated HowLongToBeatUserView");
+                return sidebarItemControl;
             };
             Visible = plugin.PluginSettingsViewModel.Settings.EnableIntegrationButtonSide;
         }

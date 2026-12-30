@@ -31,12 +31,57 @@ namespace HowLongToBeat.Views
     {
         private CancellationTokenSource _loadCts;
         private Task _loadTask;
+        private CancellationTokenSource _playniteDataCts;
+        private Task _playniteDataTask;
+        private CancellationTokenSource _chartYearCts;
+        private HashSet<Guid> _filteredGameIds;
         private HowLongToBeat Plugin { get; set; }
         private bool DisplayFirst { get; set; } = true;
         private bool _suppressPlaynitePlatformFilterEvents;
+        private bool _suppressUserDataFilterEvents;
 
         private static HowLongToBeatDatabase PluginDatabase => HowLongToBeat.PluginDatabase;
         private UserViewDataContext UserViewDataContext { get; set; } = new UserViewDataContext();
+
+        private class ChartComputationResult
+        {
+            public string[] Labels { get; set; }
+            public List<CustomerForSingle> Items { get; set; }
+        }
+
+        private class UserDataStatsResult
+        {
+            public string CompletionsCount { get; set; }
+            public string TimeSinglePlayer { get; set; }
+            public string TimeCoOp { get; set; }
+            public string TimeVs { get; set; }
+            public string CountGameBeatenBeforeTime { get; set; }
+            public string CountGameBeatenAfterTime { get; set; }
+            public string AvgGameByMonth { get; set; }
+            public string AvgTimeByGame { get; set; }
+            public string CountGameBeatenReplays { get; set; }
+            public string CountIncludesDlc { get; set; }
+            public string CountGameRetired { get; set; }
+            public string CountHltbListBacklog { get; set; }
+            public string CountHltbListPlaying { get; set; }
+            public string CountHltbListReplays { get; set; }
+            public string CountHltbListCompleted { get; set; }
+            public string CountHltbListRetired { get; set; }
+            public string CountHltbListCustom { get; set; }
+            public int PieBacklog { get; set; }
+            public int PiePlaying { get; set; }
+            public int PieReplaysList { get; set; }
+            public int PieCompleted { get; set; }
+            public int PieRetired { get; set; }
+            public int PieCustom { get; set; }
+            public int PieMarkedReplay { get; set; }
+        }
+
+        private class PlayniteDataLoadResult
+        {
+            public List<PlayniteData> Rows { get; set; }
+            public List<string> Platforms { get; set; }
+        }
 
         private bool PlayniteDataFilter(object item)
         {
@@ -49,7 +94,8 @@ namespace HowLongToBeat.Views
             Game game = data.GameContext;
 
             if (PART_FilteredGames.IsChecked == true
-                && API.Instance.MainView.FilteredGames.Find(y => y.Id == game.Id) == null)
+                && _filteredGameIds != null
+                && !_filteredGameIds.Contains(game.Id))
             {
                 return false;
             }
@@ -146,16 +192,9 @@ namespace HowLongToBeat.Views
                 lvView.Columns.RemoveAt(lvView.Columns.Count - 1);
             }
 
-            if (PluginDatabase.UserHltbData?.TitlesList?.Count != 0)
+            if (PluginDatabase.UserHltbData?.TitlesList != null && PluginDatabase.UserHltbData.TitlesList.Count > 0)
             {
-                if (PluginDatabase.UserHltbData?.TitlesList != null)
-                {
-                    UserViewDataContext.ItemsSource = PluginDatabase.UserHltbData.TitlesList.ToObservable();
-                    ApplyTitleListSortFromFilterSettings();
-
-                    SetFilter();
-                }
-
+                SetFilter();
 
                 PART_UserDataLoad.Visibility = Visibility.Visible;
                 PART_Data.Visibility = Visibility.Collapsed;
@@ -165,7 +204,8 @@ namespace HowLongToBeat.Views
             {
                 // Restore Playnite Data filters without waiting for LoadUserDataAsync / IsVisibleChanged
                 // (those paths only run when TitlesList is non-empty).
-                ApplyPlayniteDataFiltersFromSettings(PluginDatabase.PluginSettings.filterSettings);
+                DisplayFirst = false;
+                ApplyPlayniteDataFiltersFromSettings(PluginDatabase.PluginSettings?.filterSettings);
                 SetPlayniteData();
                 PART_UserData.Visibility = Visibility.Collapsed;
                 PART_TabControl.SelectedIndex = 1;
@@ -179,11 +219,6 @@ namespace HowLongToBeat.Views
 
             PluginDatabase.RefreshUserData();
 
-            PART_CbYear.SelectedIndex = 0;
-
-            UserViewDataContext.ItemsSource = PluginDatabase.UserHltbData.TitlesList.ToObservable();
-            ListViewGames.Sorting();
-
             SetFilter();
 
             StartLoadUserData();
@@ -193,7 +228,7 @@ namespace HowLongToBeat.Views
         {
             try
             {
-                DisposeCts();
+                DisposeLoadCts();
             }
             catch { }
             _loadCts = new CancellationTokenSource();
@@ -202,31 +237,82 @@ namespace HowLongToBeat.Views
 
         private async Task LoadUserDataAsync(CancellationToken cancellationToken)
         {
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                var tasks = new List<Task>
+                List<TitleList> titlesSnapshot = PluginDatabase.UserHltbData?.TitlesList != null
+                    ? new List<TitleList>(PluginDatabase.UserHltbData.TitlesList)
+                    : null;
+
+                Task<ChartComputationResult> storeTask = ComputeChartDataStoreAsync(titlesSnapshot, cancellationToken);
+                Task<ChartComputationResult> yearTask = ComputeChartDataYearAsync(titlesSnapshot, 4, cancellationToken);
+                Task<ChartComputationResult> monthlyTask = ComputeChartDataAsync(titlesSnapshot, 16, cancellationToken);
+                Task<UserDataStatsResult> statsTask = ComputeStatsAndHltbListsAsync(titlesSnapshot, cancellationToken);
+
+                await Task.WhenAll(storeTask, yearTask, monthlyTask, statsTask).ConfigureAwait(false);
+
+                if (cancellationToken.IsCancellationRequested)
                 {
-                    SetChartDataStore(cancellationToken),
-                    SetChartDataYear(4, cancellationToken),
-                    SetChartData(cancellationToken: cancellationToken),
-                    SetChartDataHltbLists(cancellationToken),
-                    SetStats(cancellationToken)
-                };
+                    return;
+                }
 
-                await Task.WhenAll(tasks).ConfigureAwait(false);
+                ChartComputationResult storeResult = storeTask.Result;
+                ChartComputationResult yearResult = yearTask.Result;
+                ChartComputationResult monthlyResult = monthlyTask.Result;
+                UserDataStatsResult statsResult = statsTask.Result;
 
-                if (cancellationToken.IsCancellationRequested) return;
-
-                await Application.Current.Dispatcher.InvokeAsync(() =>
+                var dispatcher = Application.Current?.Dispatcher;
+                if (dispatcher == null)
                 {
-                    if (cancellationToken.IsCancellationRequested) return;
+                    return;
+                }
+
+                await dispatcher.InvokeAsync(() =>
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
                     try
                     {
+                        ApplyColumnChartResult(
+                            storeResult,
+                            series => UserViewDataContext.ChartUserDataStore_Series = series,
+                            labels => UserViewDataContext.ChartUserDataStoreLabelsX_Labels = labels);
+
+                        ApplyColumnChartResult(
+                            yearResult,
+                            series => UserViewDataContext.ChartUserDataYear_Series = series,
+                            labels => UserViewDataContext.ChartUserDataYearLabelsX_Labels = labels);
+
+                        ApplyColumnChartResult(
+                            monthlyResult,
+                            series => UserViewDataContext.ChartUserData_Series = series,
+                            labels => UserViewDataContext.ChartUserDataLabelsX_Labels = labels);
+
+                        if (statsResult != null)
+                        {
+                            ApplyStatsAndHltbLists(statsResult);
+                        }
+
                         PART_UserDataLoad.Visibility = Visibility.Collapsed;
                         PART_Data.Visibility = Visibility.Visible;
+
                         // Ensure the handler is not attached multiple times
                         try { PART_LvDataContener.IsVisibleChanged -= PART_PlayniteData_IsVisibleChanged; } catch { }
                         PART_LvDataContener.IsVisibleChanged += PART_PlayniteData_IsVisibleChanged;
+
+                        if (DisplayFirst && PART_LvDataContener.IsVisible)
+                        {
+                            TriggerInitialPlayniteDataLoad();
+                        }
+
+                        sw.Stop();
+                        Common.LogDebug(string.Format(
+                            "[UserView][load-user-data] titles={0} ms={1}",
+                            titlesSnapshot != null ? titlesSnapshot.Count : 0,
+                            sw.ElapsedMilliseconds));
                     }
                     catch (Exception ex)
                     {
@@ -241,43 +327,125 @@ namespace HowLongToBeat.Views
             }
         }
 
+        private static void ApplyColumnChartResult(
+            ChartComputationResult result,
+            Action<SeriesCollection> setSeries,
+            Action<string[]> setLabels)
+        {
+            if (result == null)
+            {
+                return;
+            }
 
-        private Task SetChartDataYear(int axis = 4, CancellationToken cancellationToken = default)
+            // LiveCharts WPF series must be created on STA/UI thread.
+            ChartValues<CustomerForSingle> chartValues = new ChartValues<CustomerForSingle>();
+            for (int i = 0; i < result.Items.Count; i++)
+            {
+                chartValues.Add(result.Items[i]);
+            }
+
+            SeriesCollection chartSeries = new SeriesCollection
+            {
+                new ColumnSeries
+                {
+                    Title = string.Empty,
+                    Values = chartValues
+                }
+            };
+
+            setSeries(chartSeries);
+            setLabels(result.Labels);
+        }
+
+        private void ApplyStatsAndHltbLists(UserDataStatsResult statsResult)
+        {
+            string[] chartLabels = new string[]
+            {
+                ResourceProvider.GetString("LOCHltbUserListBacklog"),
+                ResourceProvider.GetString("LOCHltbUserListPlaying"),
+                ResourceProvider.GetString("LOCHltbUserListReplays"),
+                ResourceProvider.GetString("LOCHltbUserListCompleted"),
+                ResourceProvider.GetString("LOCHltbUserListRetired"),
+                ResourceProvider.GetString("LOCHltbUserListCustom"),
+                ResourceProvider.GetString("LOCHltbStatsMarkedAsReplayShort")
+            };
+
+            CustomerForSingle[] chartItems = new CustomerForSingle[]
+            {
+                new CustomerForSingle { Name = chartLabels[0], Values = statsResult.PieBacklog },
+                new CustomerForSingle { Name = chartLabels[1], Values = statsResult.PiePlaying },
+                new CustomerForSingle { Name = chartLabels[2], Values = statsResult.PieReplaysList },
+                new CustomerForSingle { Name = chartLabels[3], Values = statsResult.PieCompleted },
+                new CustomerForSingle { Name = chartLabels[4], Values = statsResult.PieRetired },
+                new CustomerForSingle { Name = chartLabels[5], Values = statsResult.PieCustom },
+                new CustomerForSingle { Name = chartLabels[6], Values = statsResult.PieMarkedReplay }
+            };
+
+            UserViewDataContext.ChartHltbLists_Series = BuildHltbListsPieSeries(chartItems);
+
+            UserViewDataContext.CompletionsCount = statsResult.CompletionsCount;
+            UserViewDataContext.TimeSinglePlayer = statsResult.TimeSinglePlayer;
+            UserViewDataContext.TimeCoOp = statsResult.TimeCoOp;
+            UserViewDataContext.TimeVs = statsResult.TimeVs;
+
+            UserViewDataContext.CountGameBeatenBeforeTime = statsResult.CountGameBeatenBeforeTime;
+            UserViewDataContext.CountGameBeatenAfterTime = statsResult.CountGameBeatenAfterTime;
+            UserViewDataContext.AvgGameByMonth = statsResult.AvgGameByMonth;
+            UserViewDataContext.AvgTimeByGame = statsResult.AvgTimeByGame;
+            UserViewDataContext.CountGameBeatenReplays = statsResult.CountGameBeatenReplays;
+            UserViewDataContext.CountIncludesDlc = statsResult.CountIncludesDlc;
+            UserViewDataContext.CountGameRetired = statsResult.CountGameRetired;
+
+            UserViewDataContext.CountHltbListBacklog = statsResult.CountHltbListBacklog;
+            UserViewDataContext.CountHltbListPlaying = statsResult.CountHltbListPlaying;
+            UserViewDataContext.CountHltbListReplays = statsResult.CountHltbListReplays;
+            UserViewDataContext.CountHltbListCompleted = statsResult.CountHltbListCompleted;
+            UserViewDataContext.CountHltbListRetiredList = statsResult.CountHltbListRetired;
+            UserViewDataContext.CountHltbListCustom = statsResult.CountHltbListCustom;
+        }
+
+        private Task<ChartComputationResult> ComputeChartDataYearAsync(IReadOnlyList<TitleList> titles, int axis = 4, CancellationToken cancellationToken = default(CancellationToken))
         {
             return Task.Run(() =>
             {
-                if (cancellationToken.IsCancellationRequested) return;
-                if (PluginDatabase.UserHltbData?.TitlesList == null)
+                if (cancellationToken.IsCancellationRequested || titles == null)
                 {
-                    return;
+                    return null;
                 }
 
                 try
                 {
-                    // Default data
-                    string[] ChartDataLabels = new string[axis];
-                    var seriesItems = new List<CustomerForSingle>(axis);
+                    string[] chartDataLabels = new string[axis];
+                    List<CustomerForSingle> seriesItems = new List<CustomerForSingle>(axis);
 
                     for (int i = axis - 1; i >= 0; i--)
                     {
-                        if (cancellationToken.IsCancellationRequested) return;
-                        ChartDataLabels[axis - 1 - i] = DateTime.Now.AddYears(-i).ToString("yyyy");
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            return null;
+                        }
+
+                        string yearLabel = DateTime.Now.AddYears(-i).ToString("yyyy");
+                        chartDataLabels[axis - 1 - i] = yearLabel;
                         seriesItems.Add(new CustomerForSingle
                         {
-                            Name = DateTime.Now.AddYears(-i).ToString("yyyy"),
+                            Name = yearLabel,
                             Values = 0
                         });
                     }
 
-                    var titles = PluginDatabase.UserHltbData.TitlesList;
                     for (int t = 0; t < titles.Count; t++)
                     {
-                        if (cancellationToken.IsCancellationRequested) return;
-                        var titleList = titles[t];
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            return null;
+                        }
+
+                        TitleList titleList = titles[t];
                         if (titleList?.Completion != null)
                         {
                             string tempDateTime = ((DateTime)titleList.Completion).ToString("yyyy");
-                            int index = Array.IndexOf(ChartDataLabels, tempDateTime);
+                            int index = Array.IndexOf(chartDataLabels, tempDateTime);
                             if (index >= 0)
                             {
                                 seriesItems[index].Values += 1;
@@ -285,72 +453,88 @@ namespace HowLongToBeat.Views
                         }
                     }
 
-                    if (!cancellationToken.IsCancellationRequested)
+                    return new ChartComputationResult
                     {
-                        Application.Current.Dispatcher?.Invoke(() =>
-                        {
-                            if (cancellationToken.IsCancellationRequested) return;
-                            try
-                            {
-                                // LiveCharts WPF series must be created on STA/UI thread.
-                                var chartValues = new ChartValues<CustomerForSingle>();
-                                for (int i = 0; i < seriesItems.Count; i++)
-                                {
-                                    chartValues.Add(seriesItems[i]);
-                                }
-
-                                var chartSeries = new SeriesCollection
-                                {
-                                    new ColumnSeries
-                                    {
-                                        Title = string.Empty,
-                                        Values = chartValues
-                                    }
-                                };
-
-                                UserViewDataContext.ChartUserDataYear_Series = chartSeries;
-                                UserViewDataContext.ChartUserDataYearLabelsX_Labels = ChartDataLabels;
-                            }
-                            catch (Exception ex)
-                            {
-                                Common.LogError(ex, false, false, PluginDatabase.PluginName);
-                            }
-                        });
-                    }
+                        Labels = chartDataLabels,
+                        Items = seriesItems
+                    };
                 }
                 catch (Exception ex)
                 {
                     Common.LogError(ex, false, false, PluginDatabase.PluginName);
+                    return null;
                 }
             }, cancellationToken);
         }
 
-        private Task SetChartDataStore(CancellationToken cancellationToken = default)
+        private async Task SetChartDataYearAsync(int axis = 4, CancellationToken cancellationToken = default(CancellationToken))
         {
-            return Task.Run(() =>
+            List<TitleList> titlesSnapshot = PluginDatabase.UserHltbData?.TitlesList != null
+                ? new List<TitleList>(PluginDatabase.UserHltbData.TitlesList)
+                : null;
+
+            ChartComputationResult result = await ComputeChartDataYearAsync(titlesSnapshot, axis, cancellationToken).ConfigureAwait(false);
+            if (result == null || cancellationToken.IsCancellationRequested)
             {
-                if (cancellationToken.IsCancellationRequested) return;
-                if (PluginDatabase.UserHltbData?.TitlesList == null)
+                return;
+            }
+
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null)
+            {
+                return;
+            }
+
+            await dispatcher.InvokeAsync(() =>
+            {
+                if (cancellationToken.IsCancellationRequested)
                 {
                     return;
                 }
 
                 try
                 {
-                    var dataLabel = PluginDatabase.UserHltbData.TitlesList
-                        .Where(x => x.GameStatuses.Where(y => y.Status == StatusType.Completed).Count() > 0)
+                    ApplyColumnChartResult(
+                        result,
+                        series => UserViewDataContext.ChartUserDataYear_Series = series,
+                        labels => UserViewDataContext.ChartUserDataYearLabelsX_Labels = labels);
+                }
+                catch (Exception ex)
+                {
+                    Common.LogError(ex, false, false, PluginDatabase.PluginName);
+                }
+            });
+        }
+
+        private Task<ChartComputationResult> ComputeChartDataStoreAsync(IReadOnlyList<TitleList> titles, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            return Task.Run(() =>
+            {
+                if (cancellationToken.IsCancellationRequested || titles == null)
+                {
+                    return null;
+                }
+
+                try
+                {
+                    var dataLabel = titles
+                        .Where(x => x.GameStatuses != null && x.GameStatuses.Any(y => y.Status == StatusType.Completed))
                         .GroupBy(x => x.Storefront)
                         .Select(x => new { Storefront = x.Key.IsNullOrEmpty() ? "Playnite" : x.Key, Count = x.Count() })
                         .OrderBy(x => x.Storefront)
                         .ToList();
 
-                    string[] ChartDataLabels = new string[dataLabel.Count];
-                    var seriesItems = new List<CustomerForSingle>(dataLabel.Count);
+                    string[] chartDataLabels = new string[dataLabel.Count];
+                    List<CustomerForSingle> seriesItems = new List<CustomerForSingle>(dataLabel.Count);
 
                     for (int i = 0; i < dataLabel.Count; i++)
                     {
-                        if (cancellationToken.IsCancellationRequested) return;
-                        ChartDataLabels[i] = dataLabel[i].Storefront;
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            return null;
+                        }
+
+                        chartDataLabels[i] = dataLabel[i].Storefront;
                         seriesItems.Add(new CustomerForSingle
                         {
                             Name = dataLabel[i].Storefront,
@@ -358,82 +542,64 @@ namespace HowLongToBeat.Views
                         });
                     }
 
-                    if (!cancellationToken.IsCancellationRequested)
+                    return new ChartComputationResult
                     {
-                        Application.Current.Dispatcher?.Invoke(() =>
-                        {
-                            if (cancellationToken.IsCancellationRequested) return;
-                            try
-                            {
-                                // LiveCharts WPF series must be created on STA/UI thread.
-                                var chartValues = new ChartValues<CustomerForSingle>();
-                                for (int i = 0; i < seriesItems.Count; i++)
-                                {
-                                    chartValues.Add(seriesItems[i]);
-                                }
-
-                                var chartSeries = new SeriesCollection();
-                                chartSeries.Add(new ColumnSeries
-                                {
-                                    Title = string.Empty,
-                                    Values = chartValues
-                                });
-
-                                UserViewDataContext.ChartUserDataStore_Series = chartSeries;
-                                UserViewDataContext.ChartUserDataStoreLabelsX_Labels = ChartDataLabels;
-                            }
-                            catch (Exception ex)
-                            {
-                                Common.LogError(ex, false, false, PluginDatabase.PluginName);
-                            }
-                        });
-                    }
+                        Labels = chartDataLabels,
+                        Items = seriesItems
+                    };
                 }
                 catch (Exception ex)
                 {
                     Common.LogError(ex, false, false, PluginDatabase.PluginName);
+                    return null;
                 }
             }, cancellationToken);
         }
 
-        private Task SetChartData(int axis = 16, CancellationToken cancellationToken = default)
+        private Task<ChartComputationResult> ComputeChartDataAsync(IReadOnlyList<TitleList> titles, int axis = 16, CancellationToken cancellationToken = default(CancellationToken))
         {
             return Task.Run(() =>
             {
-                if (cancellationToken.IsCancellationRequested) return;
-                if (PluginDatabase.UserHltbData?.TitlesList == null)
+                if (cancellationToken.IsCancellationRequested || titles == null)
                 {
-                    return;
+                    return null;
                 }
 
                 try
                 {
                     LocalDateYMConverter localDateYMConverter = new LocalDateYMConverter();
 
-                    // Default data
-                    string[] ChartDataLabels = new string[axis];
-                    var seriesItems = new List<CustomerForSingle>(axis);
+                    string[] chartDataLabels = new string[axis];
+                    List<CustomerForSingle> seriesItems = new List<CustomerForSingle>(axis);
 
                     for (int i = axis - 1; i >= 0; i--)
                     {
-                        if (cancellationToken.IsCancellationRequested) return;
-                        ChartDataLabels[axis - 1 - i] = (string)localDateYMConverter.Convert(DateTime.Now.AddMonths(-i), null, null, null);
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            return null;
+                        }
+
+                        string monthLabel = (string)localDateYMConverter.Convert(DateTime.Now.AddMonths(-i), null, null, null);
+                        chartDataLabels[axis - 1 - i] = monthLabel;
                         seriesItems.Add(new CustomerForSingle
                         {
-                            Name = (string)localDateYMConverter.Convert(DateTime.Now.AddMonths(-i), null, null, null),
+                            Name = monthLabel,
                             Values = 0
                         });
                     }
 
-                    var titles = PluginDatabase.UserHltbData.TitlesList;
                     for (int t = 0; t < titles.Count; t++)
                     {
-                        if (cancellationToken.IsCancellationRequested) return;
-                        var titleList = titles[t];
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            return null;
+                        }
+
+                        TitleList titleList = titles[t];
                         if (titleList?.Completion != null)
                         {
                             string tempDateTime = (string)localDateYMConverter.Convert((DateTime)titleList.Completion, null, null, null);
-                            int index = Array.IndexOf(ChartDataLabels, tempDateTime);
+                            int index = Array.IndexOf(chartDataLabels, tempDateTime);
                             if (index >= 0)
                             {
                                 seriesItems[index].Values += 1;
@@ -441,40 +607,16 @@ namespace HowLongToBeat.Views
                         }
                     }
 
-                    if (!cancellationToken.IsCancellationRequested)
+                    return new ChartComputationResult
                     {
-                        Application.Current.Dispatcher?.Invoke(() =>
-                        {
-                            if (cancellationToken.IsCancellationRequested) return;
-                            try
-                            {
-                                // LiveCharts WPF series must be created on STA/UI thread.
-                                var chartValues = new ChartValues<CustomerForSingle>();
-                                for (int i = 0; i < seriesItems.Count; i++)
-                                {
-                                    chartValues.Add(seriesItems[i]);
-                                }
-
-                                var chartSeries = new SeriesCollection();
-                                chartSeries.Add(new ColumnSeries
-                                {
-                                    Title = string.Empty,
-                                    Values = chartValues
-                                });
-
-                                UserViewDataContext.ChartUserData_Series = chartSeries;
-                                UserViewDataContext.ChartUserDataLabelsX_Labels = ChartDataLabels;
-                            }
-                            catch (Exception ex)
-                            {
-                                Common.LogError(ex, false, false, PluginDatabase.PluginName);
-                            }
-                        });
-                    }
+                        Labels = chartDataLabels,
+                        Items = seriesItems
+                    };
                 }
                 catch (Exception ex)
                 {
                     Common.LogError(ex, false, false, PluginDatabase.PluginName);
+                    return null;
                 }
             }, cancellationToken);
         }
@@ -503,225 +645,279 @@ namespace HowLongToBeat.Views
             return series;
         }
 
-        private Task SetChartDataHltbLists(CancellationToken cancellationToken = default)
+        private Task<UserDataStatsResult> ComputeStatsAndHltbListsAsync(IList<TitleList> titles, CancellationToken cancellationToken = default(CancellationToken))
         {
             return Task.Run(() =>
             {
-                if (cancellationToken.IsCancellationRequested)
+                if (cancellationToken.IsCancellationRequested || titles == null)
                 {
-                    return;
-                }
-
-                if (PluginDatabase.UserHltbData?.TitlesList == null)
-                {
-                    return;
+                    return null;
                 }
 
                 try
                 {
-                    int countBacklog = HowLongToBeatStats.GetCountByHltbListStatus(StatusType.Backlog);
-                    int countPlaying = HowLongToBeatStats.GetCountByHltbListStatus(StatusType.Playing);
-                    int countReplaysList = HowLongToBeatStats.GetCountByHltbListStatus(StatusType.Replays);
-                    int countCompleted = HowLongToBeatStats.GetCountByHltbListStatus(StatusType.Completed);
-                    int countRetired = HowLongToBeatStats.GetCountByHltbListStatus(StatusType.Retired);
-                    int countCustom = HowLongToBeatStats.GetCountByHltbListStatus(StatusType.CustomTab);
-                    int countMarkedReplay = HowLongToBeatStats.GetCountMarkedAsReplay();
+                    PluginDatabase.LogUserDataTimeToBeatCoverage(titles);
 
-                    if (!cancellationToken.IsCancellationRequested)
+                    HltbUserDataSummary summary = HowLongToBeatStats.GetUserDataSummary((IReadOnlyList<TitleList>)titles, cancellationToken);
+                    if (cancellationToken.IsCancellationRequested)
                     {
-                        Application.Current.Dispatcher?.Invoke(() =>
-                        {
-                            if (cancellationToken.IsCancellationRequested)
-                            {
-                                return;
-                            }
-
-                            try
-                            {
-                                string[] chartLabels = new string[]
-                                {
-                                    ResourceProvider.GetString("LOCHltbUserListBacklog"),
-                                    ResourceProvider.GetString("LOCHltbUserListPlaying"),
-                                    ResourceProvider.GetString("LOCHltbUserListReplays"),
-                                    ResourceProvider.GetString("LOCHltbUserListCompleted"),
-                                    ResourceProvider.GetString("LOCHltbUserListRetired"),
-                                    ResourceProvider.GetString("LOCHltbUserListCustom"),
-                                    ResourceProvider.GetString("LOCHltbStatsMarkedAsReplayShort")
-                                };
-
-                                CustomerForSingle[] chartItems = new CustomerForSingle[]
-                                {
-                                    new CustomerForSingle { Name = chartLabels[0], Values = countBacklog },
-                                    new CustomerForSingle { Name = chartLabels[1], Values = countPlaying },
-                                    new CustomerForSingle { Name = chartLabels[2], Values = countReplaysList },
-                                    new CustomerForSingle { Name = chartLabels[3], Values = countCompleted },
-                                    new CustomerForSingle { Name = chartLabels[4], Values = countRetired },
-                                    new CustomerForSingle { Name = chartLabels[5], Values = countCustom },
-                                    new CustomerForSingle { Name = chartLabels[6], Values = countMarkedReplay }
-                                };
-
-                                UserViewDataContext.ChartHltbLists_Series = BuildHltbListsPieSeries(chartItems);
-                            }
-                            catch (Exception ex)
-                            {
-                                Common.LogError(ex, false, false, PluginDatabase.PluginName);
-                            }
-                        });
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Common.LogError(ex, false, false, PluginDatabase.PluginName);
-                }
-            }, cancellationToken);
-        }
-
-        private Task SetStats(CancellationToken cancellationToken = default)
-        {
-            return Task.Run(() =>
-            {
-                if (cancellationToken.IsCancellationRequested) return;
-                if (PluginDatabase.UserHltbData?.TitlesList == null)
-                {
-                    return;
-                }
-
-                try
-                {
-                    List<TitleList> titleLists = PluginDatabase.UserHltbData.TitlesList;
-
-                    if (cancellationToken.IsCancellationRequested) return;
-                    PluginDatabase.LogUserDataTimeToBeatCoverage(titleLists);
-
-                    var completionsCount = titleLists.Count(x => x.GameStatuses.Any(y => y.Status == StatusType.Completed)).ToString();
-
-                    long timeSinglePlayer = 0;
-                    long timeCoOp = 0;
-                    long timeVs = 0;
-
-                    foreach (var titleList in titleLists)
-                    {
-                        if (cancellationToken.IsCancellationRequested) return;
-                        if (titleList.HltbUserData.Completionist != 0)
-                        {
-                            timeSinglePlayer += titleList.HltbUserData.Completionist;
-                        }
-                        else if (titleList.HltbUserData.MainExtra != 0)
-                        {
-                            timeSinglePlayer += titleList.HltbUserData.MainExtra;
-                        }
-                        else if (titleList.HltbUserData.MainStory != 0)
-                        {
-                            timeSinglePlayer += titleList.HltbUserData.MainStory;
-                        }
-
-                        timeCoOp += titleList.HltbUserData.CoOp;
-                        timeVs += titleList.HltbUserData.Vs;
+                        return null;
                     }
 
                     PlayTimeToStringConverterWithZero converter = new PlayTimeToStringConverterWithZero();
 
-                    var timeSinglePlayerStr = (string)converter.Convert(timeSinglePlayer, null, null, CultureInfo.CurrentCulture);
-                    var timeCoOpStr = (string)converter.Convert(timeCoOp, null, null, CultureInfo.CurrentCulture);
-                    var timeVsStr = (string)converter.Convert(timeVs, null, null, CultureInfo.CurrentCulture);
-
-                    var countBefore = HowLongToBeatStats.GetCountGameBeatenBeforeTime().ToString();
-                    var countAfter = HowLongToBeatStats.GetCountGameBeatenAfterTime().ToString();
-                    var avgGameByMonth = string.Format("{0:0.0}", HowLongToBeatStats.GetAvgGameByMonth()).ToString();
-                    var avgTimeByGame = (string)converter.Convert(HowLongToBeatStats.GetAvgTimeByGame(), null, null, CultureInfo.CurrentCulture);
-                    var countReplays = HowLongToBeatStats.GetCountMarkedAsReplay().ToString();
-                    var countIncludesDlc = HowLongToBeatStats.GetCountIncludesDlc().ToString();
-                    var countRetired = HowLongToBeatStats.GetCountGameRetired().ToString();
-
-                    var countHltbListBacklog = HowLongToBeatStats.GetCountByHltbListStatus(StatusType.Backlog).ToString();
-                    var countHltbListPlaying = HowLongToBeatStats.GetCountByHltbListStatus(StatusType.Playing).ToString();
-                    var countHltbListReplays = HowLongToBeatStats.GetCountByHltbListStatus(StatusType.Replays).ToString();
-                    var countHltbListCompleted = HowLongToBeatStats.GetCountByHltbListStatus(StatusType.Completed).ToString();
-                    var countHltbListRetired = HowLongToBeatStats.GetCountByHltbListStatus(StatusType.Retired).ToString();
-                    var countHltbListCustom = HowLongToBeatStats.GetCountByHltbListStatus(StatusType.CustomTab).ToString();
-
-                    Application.Current.Dispatcher?.Invoke(() =>
+                    return new UserDataStatsResult
                     {
-                        if (cancellationToken.IsCancellationRequested) return;
-                        try
-                        {
-                            UserViewDataContext.CompletionsCount = completionsCount;
-                            UserViewDataContext.TimeSinglePlayer = timeSinglePlayerStr;
-                            UserViewDataContext.TimeCoOp = timeCoOpStr;
-                            UserViewDataContext.TimeVs = timeVsStr;
-
-                            UserViewDataContext.CountGameBeatenBeforeTime = countBefore;
-                            UserViewDataContext.CountGameBeatenAfterTime = countAfter;
-                            UserViewDataContext.AvgGameByMonth = avgGameByMonth;
-                            UserViewDataContext.AvgTimeByGame = avgTimeByGame;
-                            UserViewDataContext.CountGameBeatenReplays = countReplays;
-                            UserViewDataContext.CountIncludesDlc = countIncludesDlc;
-                            UserViewDataContext.CountGameRetired = countRetired;
-
-                            UserViewDataContext.CountHltbListBacklog = countHltbListBacklog;
-                            UserViewDataContext.CountHltbListPlaying = countHltbListPlaying;
-                            UserViewDataContext.CountHltbListReplays = countHltbListReplays;
-                            UserViewDataContext.CountHltbListCompleted = countHltbListCompleted;
-                            UserViewDataContext.CountHltbListRetiredList = countHltbListRetired;
-                            UserViewDataContext.CountHltbListCustom = countHltbListCustom;
-                        }
-                        catch (Exception ex)
-                        {
-                            Common.LogError(ex, false, false, PluginDatabase.PluginName);
-                        }
-                    });
+                        CompletionsCount = summary.CompletionsCount.ToString(),
+                        TimeSinglePlayer = (string)converter.Convert(summary.TimeSinglePlayer, null, null, CultureInfo.CurrentCulture),
+                        TimeCoOp = (string)converter.Convert(summary.TimeCoOp, null, null, CultureInfo.CurrentCulture),
+                        TimeVs = (string)converter.Convert(summary.TimeVs, null, null, CultureInfo.CurrentCulture),
+                        CountGameBeatenBeforeTime = summary.CountGameBeatenBeforeTime.ToString(),
+                        CountGameBeatenAfterTime = summary.CountGameBeatenAfterTime.ToString(),
+                        AvgGameByMonth = string.Format("{0:0.0}", summary.AvgGameByMonth),
+                        AvgTimeByGame = (string)converter.Convert(summary.AvgTimeByGame, null, null, CultureInfo.CurrentCulture),
+                        CountGameBeatenReplays = summary.CountMarkedAsReplay.ToString(),
+                        CountIncludesDlc = summary.CountIncludesDlc.ToString(),
+                        CountGameRetired = summary.CountRetired.ToString(),
+                        CountHltbListBacklog = summary.CountHltbListBacklog.ToString(),
+                        CountHltbListPlaying = summary.CountHltbListPlaying.ToString(),
+                        CountHltbListReplays = summary.CountHltbListReplays.ToString(),
+                        CountHltbListCompleted = summary.CountHltbListCompleted.ToString(),
+                        CountHltbListRetired = summary.CountHltbListRetired.ToString(),
+                        CountHltbListCustom = summary.CountHltbListCustom.ToString(),
+                        PieBacklog = summary.CountHltbListBacklog,
+                        PiePlaying = summary.CountHltbListPlaying,
+                        PieReplaysList = summary.CountHltbListReplays,
+                        PieCompleted = summary.CountHltbListCompleted,
+                        PieRetired = summary.CountHltbListRetired,
+                        PieCustom = summary.CountHltbListCustom,
+                        PieMarkedReplay = summary.CountMarkedAsReplay
+                    };
+                }
+                catch (OperationCanceledException)
+                {
+                    return null;
                 }
                 catch (Exception ex)
                 {
                     Common.LogError(ex, false, false, PluginDatabase.PluginName);
+                    return null;
                 }
             }, cancellationToken);
+        }
+
+        private void CaptureFilteredGameIds()
+        {
+            if (PART_FilteredGames?.IsChecked == true && API.Instance.MainView?.FilteredGames != null)
+            {
+                _filteredGameIds = new HashSet<Guid>(
+                    API.Instance.MainView.FilteredGames
+                        .Where(g => g != null)
+                        .Select(g => g.Id));
+            }
+            else
+            {
+                _filteredGameIds = null;
+            }
+        }
+
+        private void ApplyPlayniteDataViewFilter()
+        {
+            if (ListViewDataGames?.ItemsSource == null)
+            {
+                return;
+            }
+
+            CaptureFilteredGameIds();
+
+            CollectionView view = (CollectionView)CollectionViewSource.GetDefaultView(ListViewDataGames.ItemsSource);
+            if (view != null)
+            {
+                using (view.DeferRefresh())
+                {
+                    view.Filter = PlayniteDataFilter;
+                    ListViewDataGames.Sorting();
+                }
+            }
         }
 
         private void SetPlayniteData()
         {
             try
             {
-                //PART_DataLoad.Visibility = Visibility.Visible;
-                //PART_LvDataContener.Visibility = Visibility.Collapsed;
-
-                if (ListViewDataGames.ItemsSource == null)
+                if (ListViewDataGames.ItemsSource != null)
                 {
-                    ListViewDataGames.ItemsSource = PluginDatabase.GetAllCache().Where(x => !x.HasDataEmpty && !x.Hidden)
-                          .Select(x => new PlayniteData
-                          {
-                              GameContext = API.Instance.Database.Games.Get(x.Id),
-                              ViewProgressBar = PluginDatabase.PluginSettings.EnableProgressBarInDataView
-                          }).ToObservable();
+                    ApplyPlayniteDataViewFilter();
+                    PART_DataLoad.Visibility = Visibility.Collapsed;
+                    PART_LvDataContener.Visibility = Visibility.Visible;
+                    return;
                 }
 
-                CollectionView view = (CollectionView)CollectionViewSource.GetDefaultView(ListViewDataGames.ItemsSource);
-                view.Filter = PlayniteDataFilter;
-
-                PluginDatabase.PluginSettings.filterSettings.EnsureNestedFilters();
-                string savedPlatform = PluginDatabase.PluginSettings.filterSettings.PlayniteData.Platform;
-                RefreshPlaynitePlatformFilterCombo(savedPlatform);
-
-                CollectionViewSource.GetDefaultView(ListViewDataGames.ItemsSource).Refresh();
-                ListViewDataGames.Sorting();
+                DisposePlayniteDataCts();
+                _playniteDataCts = new CancellationTokenSource();
+                _playniteDataTask = LoadPlayniteDataAsync(_playniteDataCts.Token);
             }
             catch (Exception ex)
             {
                 Common.LogError(ex, false, false, PluginDatabase.PluginName);
+                PART_DataLoad.Visibility = Visibility.Collapsed;
+                PART_LvDataContener.Visibility = Visibility.Visible;
             }
-
-            PART_DataLoad.Visibility = Visibility.Collapsed;
-            PART_LvDataContener.Visibility = Visibility.Visible;
         }
 
+        private async Task LoadPlayniteDataAsync(CancellationToken cancellationToken)
+        {
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            PART_DataLoad.Visibility = Visibility.Visible;
+            PART_LvDataContener.Visibility = Visibility.Collapsed;
+
+            bool enableProgressBar = PluginDatabase.PluginSettings.EnableProgressBarInDataView;
+            PluginDatabase.PluginSettings.filterSettings.EnsureNestedFilters();
+            string savedPlatform = PluginDatabase.PluginSettings.filterSettings.PlayniteData.Platform;
+            CaptureFilteredGameIds();
+
+            try
+            {
+                PlayniteDataLoadResult result = await Task.Run(() =>
+                {
+                    List<PlayniteData> rows = new List<PlayniteData>();
+                    HashSet<string> platformSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (GameHowLongToBeat cached in PluginDatabase.GetAllCache())
+                    {
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            return null;
+                        }
+
+                        if (cached == null || cached.HasDataEmpty || cached.Hidden)
+                        {
+                            continue;
+                        }
+
+                        Game game = API.Instance.Database.Games.Get(cached.Id);
+                        if (game == null)
+                        {
+                            continue;
+                        }
+
+                        long timeToBeat = cached.GetData()?.GameHltbData?.TimeToBeat ?? 0;
+                        string source = PlayniteTools.GetSourceName(game);
+                        rows.Add(new PlayniteData(game, timeToBeat, source, enableProgressBar));
+
+                        if (game.Platforms != null)
+                        {
+                            for (int i = 0; i < game.Platforms.Count; i++)
+                            {
+                                Platform platform = game.Platforms[i];
+                                if (platform != null && !platform.Name.IsNullOrEmpty())
+                                {
+                                    platformSet.Add(platform.Name);
+                                }
+                            }
+                        }
+                    }
+
+                    platformSet.Add(FilterSettings.HltbListStatusAll);
+                    List<string> platforms = platformSet.OrderBy(x => x).ToList();
+
+                    return new PlayniteDataLoadResult
+                    {
+                        Rows = rows,
+                        Platforms = platforms
+                    };
+                }, cancellationToken).ConfigureAwait(false);
+
+                if (result == null || cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                var dispatcher = Application.Current?.Dispatcher;
+                if (dispatcher == null)
+                {
+                    return;
+                }
+
+                await dispatcher.InvokeAsync(() =>
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        string currentPlatform = PART_CbPlaynitePlatform?.SelectedItem?.ToString();
+                        if (currentPlatform.IsNullOrEmpty())
+                        {
+                            currentPlatform = PluginDatabase.PluginSettings?.filterSettings?.PlayniteData?.Platform ?? savedPlatform;
+                        }
+
+                        SetPlaynitePlatformFilterItems(result.Platforms, currentPlatform);
+                        CaptureFilteredGameIds();
+
+                        ListViewDataGames.ItemsSource = result.Rows;
+
+                        CollectionView view = (CollectionView)CollectionViewSource.GetDefaultView(ListViewDataGames.ItemsSource);
+                        if (view != null)
+                        {
+                            using (view.DeferRefresh())
+                            {
+                                view.Filter = PlayniteDataFilter;
+                                ListViewDataGames.Sorting();
+                            }
+                        }
+
+                        sw.Stop();
+                        Common.LogDebug(string.Format(
+                            "[UserView][load-playnite-data] rows={0} platforms={1} ms={2}",
+                            result.Rows.Count,
+                            result.Platforms.Count,
+                            sw.ElapsedMilliseconds));
+                    }
+                    catch (Exception ex)
+                    {
+                        Common.LogError(ex, false, false, PluginDatabase.PluginName);
+                    }
+                    finally
+                    {
+                        PART_DataLoad.Visibility = Visibility.Collapsed;
+                        PART_LvDataContener.Visibility = Visibility.Visible;
+                    }
+                });
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Common.LogError(ex, false, false, PluginDatabase.PluginName);
+                var dispatcher = Application.Current?.Dispatcher;
+                if (dispatcher != null)
+                {
+                    await dispatcher.InvokeAsync(() =>
+                    {
+                        if (!cancellationToken.IsCancellationRequested)
+                        {
+                            PART_DataLoad.Visibility = Visibility.Collapsed;
+                            PART_LvDataContener.Visibility = Visibility.Visible;
+                        }
+                    });
+                }
+            }
+        }
+
+        private void TriggerInitialPlayniteDataLoad()
+        {
+            DisplayFirst = false;
+            ApplyPlayniteDataFiltersFromSettings(PluginDatabase.PluginSettings?.filterSettings);
+            SetPlayniteData();
+        }
 
         private void PART_PlayniteData_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
         {
             if (((FrameworkElement)sender).Visibility == Visibility.Visible && DisplayFirst)
             {
-                ApplyPlayniteDataFiltersFromSettings(PluginDatabase.PluginSettings.filterSettings);
-                SetPlayniteData();
-                DisplayFirst = false;
+                TriggerInitialPlayniteDataLoad();
             }
         }
 
@@ -803,27 +999,42 @@ namespace HowLongToBeat.Views
 
         private void SetFilter()
         {
-            InitializeHltbListStatusCombo();
+            if (PluginDatabase.UserHltbData?.TitlesList == null)
+            {
+                return;
+            }
 
-            // Filter
-            List<string> listYear = PluginDatabase.UserHltbData.TitlesList.Select(x => x.Completion?.ToString("yyyy") ?? "----").Distinct().OrderBy(x => x).ToList();
-            PART_CbYear.ItemsSource = null;
-            PART_CbYear.ItemsSource = listYear;
-            PART_CbYear.SelectedIndex = 0;
+            _suppressUserDataFilterEvents = true;
+            try
+            {
+                InitializeHltbListStatusCombo();
 
-            List<string> listStoreFront = PluginDatabase.UserHltbData.TitlesList.Where(x => !x.Storefront.IsNullOrEmpty()).Select(y => y.Storefront).Distinct().ToList();
-            listStoreFront.AddMissing("----");
-            listStoreFront = listStoreFront.OrderBy(x => x).ToList();
-            PART_CbStorefront.ItemsSource = null;
-            PART_CbStorefront.ItemsSource = listStoreFront;
-            PART_CbStorefront.SelectedIndex = 0;
+                List<TitleList> titles = PluginDatabase.UserHltbData.TitlesList;
 
-            List<string> listPlatform = PluginDatabase.UserHltbData.TitlesList.Where(x => !x.Platform.IsNullOrEmpty()).Select(y => y.Platform).Distinct().ToList();
-            listPlatform.AddMissing("----");
-            listPlatform = listPlatform.OrderBy(x => x).ToList();
-            PART_CbPlatform.ItemsSource = null;
-            PART_CbPlatform.ItemsSource = listPlatform;
-            PART_CbPlatform.SelectedIndex = 0;
+                // Filter
+                List<string> listYear = titles.Select(x => x.Completion?.ToString("yyyy") ?? "----").Distinct().OrderBy(x => x).ToList();
+                PART_CbYear.ItemsSource = null;
+                PART_CbYear.ItemsSource = listYear;
+                PART_CbYear.SelectedIndex = 0;
+
+                List<string> listStoreFront = titles.Where(x => !x.Storefront.IsNullOrEmpty()).Select(y => y.Storefront).Distinct().ToList();
+                listStoreFront.AddMissing("----");
+                listStoreFront = listStoreFront.OrderBy(x => x).ToList();
+                PART_CbStorefront.ItemsSource = null;
+                PART_CbStorefront.ItemsSource = listStoreFront;
+                PART_CbStorefront.SelectedIndex = 0;
+
+                List<string> listPlatform = titles.Where(x => !x.Platform.IsNullOrEmpty()).Select(y => y.Platform).Distinct().ToList();
+                listPlatform.AddMissing("----");
+                listPlatform = listPlatform.OrderBy(x => x).ToList();
+                PART_CbPlatform.ItemsSource = null;
+                PART_CbPlatform.ItemsSource = listPlatform;
+                PART_CbPlatform.SelectedIndex = 0;
+            }
+            finally
+            {
+                _suppressUserDataFilterEvents = false;
+            }
 
             ApplyFilterSettingsToUi(PluginDatabase.PluginSettings.filterSettings);
         }
@@ -832,25 +1043,44 @@ namespace HowLongToBeat.Views
         {
             if (filterSettings == null)
             {
+                FilterData(
+                    PART_NameSearch?.Text,
+                    PART_CbYear?.SelectedItem?.ToString(),
+                    PART_CbStorefront?.SelectedItem?.ToString(),
+                    PART_CbPlatform?.SelectedItem?.ToString());
                 return;
             }
 
             filterSettings.EnsureNestedFilters();
             UserDataFilterSettings userData = filterSettings.UserData;
 
-            SelectComboBoxValue(PART_CbYear, userData.Year);
-            SelectComboBoxValue(PART_CbStorefront, userData.Storefront);
-            SelectComboBoxValue(PART_CbPlatform, userData.Platform);
+            _suppressUserDataFilterEvents = true;
+            try
+            {
+                SelectComboBoxValue(PART_CbYear, userData.Year);
+                SelectComboBoxValue(PART_CbStorefront, userData.Storefront);
+                SelectComboBoxValue(PART_CbPlatform, userData.Platform);
 
-            PART_NameSearch.Text = userData.NameSearch ?? string.Empty;
-            PART_Replays.IsChecked = userData.OnlyReplays;
-            PART_IncludesDlc.IsChecked = userData.OnlyIncludesDlc;
-            PART_OnlyNotPlayed.IsChecked = userData.OnlyNotPlayed;
-            PART_OnlyInstalled.IsChecked = userData.OnlyInstalled;
-            SelectHltbListStatusFilter(userData.HltbListStatus);
+                PART_NameSearch.Text = userData.NameSearch ?? string.Empty;
+                PART_Replays.IsChecked = userData.OnlyReplays;
+                PART_IncludesDlc.IsChecked = userData.OnlyIncludesDlc;
+                PART_OnlyNotPlayed.IsChecked = userData.OnlyNotPlayed;
+                PART_OnlyInstalled.IsChecked = userData.OnlyInstalled;
+                SelectHltbListStatusFilter(userData.HltbListStatus);
+            }
+            finally
+            {
+                _suppressUserDataFilterEvents = false;
+            }
 
-            ApplyTitleListSort(filterSettings);
-            FilterData(PART_NameSearch.Text, PART_CbYear.Text, PART_CbStorefront.Text, PART_CbPlatform.Text);
+            ConfigureTitleListSort(filterSettings);
+            FilterData(
+                PART_NameSearch.Text,
+                PART_CbYear.SelectedItem?.ToString(),
+                PART_CbStorefront.SelectedItem?.ToString(),
+                PART_CbPlatform.SelectedItem?.ToString(),
+                applySort: false);
+            ListViewGames?.ApplyConfiguredSort();
 
             ApplyPlayniteDataFiltersFromSettings(filterSettings);
         }
@@ -894,13 +1124,33 @@ namespace HowLongToBeat.Views
             if (ListViewDataGames?.ItemsSource != null)
             {
                 RefreshPlaynitePlatformFilterCombo(playniteData.Platform);
-                CollectionView view = (CollectionView)CollectionViewSource.GetDefaultView(ListViewDataGames.ItemsSource);
-                view?.Refresh();
-                ListViewDataGames.Sorting();
+                ApplyPlayniteDataViewFilter();
             }
             else if (PART_CbPlaynitePlatform != null)
             {
                 RefreshPlaynitePlatformFilterCombo(playniteData.Platform);
+            }
+        }
+
+        private void SetPlaynitePlatformFilterItems(List<string> platforms, string selectedPlatform)
+        {
+            if (PART_CbPlaynitePlatform == null)
+            {
+                return;
+            }
+
+            _suppressPlaynitePlatformFilterEvents = true;
+            try
+            {
+                PART_CbPlaynitePlatform.ItemsSource = null;
+                PART_CbPlaynitePlatform.ItemsSource = platforms;
+                SelectComboBoxValue(
+                    PART_CbPlaynitePlatform,
+                    selectedPlatform.IsNullOrEmpty() ? FilterSettings.HltbListStatusAll : selectedPlatform);
+            }
+            finally
+            {
+                _suppressPlaynitePlatformFilterEvents = false;
             }
         }
 
@@ -911,42 +1161,28 @@ namespace HowLongToBeat.Views
                 return;
             }
 
-            _suppressPlaynitePlatformFilterEvents = true;
-            try
+            HashSet<string> listPlatform = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (ListViewDataGames?.ItemsSource != null)
             {
-                List<string> listPlatform = new List<string>();
-                if (ListViewDataGames?.ItemsSource != null)
+                foreach (PlayniteData row in ListViewDataGames.ItemsSource.OfType<PlayniteData>())
                 {
-                    foreach (PlayniteData row in ListViewDataGames.ItemsSource.OfType<PlayniteData>())
+                    if (row?.GameContext?.Platforms == null)
                     {
-                        if (row?.GameContext?.Platforms == null)
-                        {
-                            continue;
-                        }
+                        continue;
+                    }
 
-                        foreach (Platform platform in row.GameContext.Platforms)
+                    foreach (Platform platform in row.GameContext.Platforms)
+                    {
+                        if (platform != null && !platform.Name.IsNullOrEmpty())
                         {
-                            if (platform != null && !platform.Name.IsNullOrEmpty())
-                            {
-                                listPlatform.AddMissing(platform.Name);
-                            }
+                            listPlatform.Add(platform.Name);
                         }
                     }
                 }
-
-                listPlatform.AddMissing(FilterSettings.HltbListStatusAll);
-                listPlatform = listPlatform.OrderBy(x => x).ToList();
-
-                PART_CbPlaynitePlatform.ItemsSource = null;
-                PART_CbPlaynitePlatform.ItemsSource = listPlatform;
-                SelectComboBoxValue(
-                    PART_CbPlaynitePlatform,
-                    selectedPlatform.IsNullOrEmpty() ? FilterSettings.HltbListStatusAll : selectedPlatform);
             }
-            finally
-            {
-                _suppressPlaynitePlatformFilterEvents = false;
-            }
+
+            listPlatform.Add(FilterSettings.HltbListStatusAll);
+            SetPlaynitePlatformFilterItems(listPlatform.OrderBy(x => x).ToList(), selectedPlatform);
         }
 
         private static string GetSortingDataName(TitleListSort titleListSort)
@@ -1003,7 +1239,7 @@ namespace HowLongToBeat.Views
             ApplyTitleListSort(PluginDatabase.PluginSettings.filterSettings);
         }
 
-        private void ApplyTitleListSort(FilterSettings filterSettings)
+        private void ConfigureTitleListSort(FilterSettings filterSettings)
         {
             if (filterSettings == null || ListViewGames == null)
             {
@@ -1013,8 +1249,18 @@ namespace HowLongToBeat.Views
             filterSettings.EnsureNestedFilters();
             UserDataFilterSettings userData = filterSettings.UserData;
 
-            ListViewGames.SortingDefaultDataName = GetSortingDataName(userData.TitleListSort);
             ListViewGames.SortingSortDirection = userData.IsAsc ? ListSortDirection.Ascending : ListSortDirection.Descending;
+            ListViewGames.SortingDefaultDataName = GetSortingDataName(userData.TitleListSort);
+        }
+
+        private void ApplyTitleListSort(FilterSettings filterSettings)
+        {
+            if (filterSettings == null || ListViewGames == null)
+            {
+                return;
+            }
+
+            ConfigureTitleListSort(filterSettings);
             ListViewGames.ApplyConfiguredSort();
         }
 
@@ -1039,6 +1285,11 @@ namespace HowLongToBeat.Views
 
         private void TextBox_TextChanged(object sender, TextChangedEventArgs e)
         {
+            if (_suppressUserDataFilterEvents)
+            {
+                return;
+            }
+
             try
             {
                 FilterData(PART_NameSearch.Text, PART_CbYear.Text, PART_CbStorefront.Text, PART_CbPlatform.Text);
@@ -1048,12 +1299,17 @@ namespace HowLongToBeat.Views
 
         private void PART_CbYear_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
+            if (_suppressUserDataFilterEvents)
+            {
+                return;
+            }
+
             try
             {
                 if (((ComboBox)sender).SelectedValue != null)
                 {
-                    string Year = ((ComboBox)sender).SelectedValue.ToString();
-                    FilterData(PART_NameSearch.Text, Year, PART_CbStorefront.Text, PART_CbPlatform.Text);
+                    string year = ((ComboBox)sender).SelectedValue.ToString();
+                    FilterData(PART_NameSearch.Text, year, PART_CbStorefront.Text, PART_CbPlatform.Text);
                 }
             }
             catch { }
@@ -1061,12 +1317,17 @@ namespace HowLongToBeat.Views
 
         private void PART_CbStorefront_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
+            if (_suppressUserDataFilterEvents)
+            {
+                return;
+            }
+
             try
             {
                 if (((ComboBox)sender).SelectedValue != null)
                 {
-                    string StoreFront = ((ComboBox)sender).SelectedValue.ToString();
-                    FilterData(PART_NameSearch.Text, PART_CbYear.Text, StoreFront, PART_CbPlatform.Text);
+                    string storeFront = ((ComboBox)sender).SelectedValue.ToString();
+                    FilterData(PART_NameSearch.Text, PART_CbYear.Text, storeFront, PART_CbPlatform.Text);
                 }
             }
             catch { }
@@ -1074,12 +1335,17 @@ namespace HowLongToBeat.Views
 
         private void PART_CbPlatform_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
+            if (_suppressUserDataFilterEvents)
+            {
+                return;
+            }
+
             try
             {
                 if (((ComboBox)sender).SelectedValue != null)
                 {
-                    string Platform = ((ComboBox)sender).SelectedValue.ToString();
-                    FilterData(PART_NameSearch.Text, PART_CbYear.Text, PART_CbStorefront.Text, Platform);
+                    string platform = ((ComboBox)sender).SelectedValue.ToString();
+                    FilterData(PART_NameSearch.Text, PART_CbYear.Text, PART_CbStorefront.Text, platform);
                 }
             }
             catch { }
@@ -1087,6 +1353,11 @@ namespace HowLongToBeat.Views
 
         private void PART_CbHltbListStatus_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
+            if (_suppressUserDataFilterEvents)
+            {
+                return;
+            }
+
             try
             {
                 if (PART_CbHltbListStatus.SelectedItem != null)
@@ -1099,6 +1370,11 @@ namespace HowLongToBeat.Views
 
         private void CheckBox_Checked(object sender, RoutedEventArgs e)
         {
+            if (_suppressUserDataFilterEvents)
+            {
+                return;
+            }
+
             try
             {
                 FilterData(PART_NameSearch.Text, PART_CbYear.Text, PART_CbStorefront.Text, PART_CbPlatform.Text);
@@ -1107,92 +1383,68 @@ namespace HowLongToBeat.Views
         }
 
 
-        private void FilterData(string Name, string Year, string StoreFront, string Platform)
+        private void FilterData(string name, string year, string storeFront, string platform, bool applySort = true)
         {
-            // nothing
-            if ((Year.IsNullOrEmpty() || Year.IsEqual("----")) && (StoreFront.IsNullOrEmpty() || StoreFront.IsEqual("----")) && (Platform.IsNullOrEmpty() || Platform.IsEqual("----")))
+            if (PluginDatabase.UserHltbData?.TitlesList == null)
             {
-                UserViewDataContext.ItemsSource = PluginDatabase.UserHltbData.TitlesList.ToObservable();
-            }
-            // StoreFront only
-            else if ((Year.IsNullOrEmpty() || Year.IsEqual("----")) && (Platform.IsNullOrEmpty() || Platform.IsEqual("----")))
-            {
-                UserViewDataContext.ItemsSource = PluginDatabase.UserHltbData.TitlesList
-                    .Where(x => x.Storefront != null && x.Storefront.IsEqual(StoreFront)).ToObservable();
-            }
-            // Year only
-            else if ((StoreFront.IsNullOrEmpty() || StoreFront.IsEqual("----")) && (Platform.IsNullOrEmpty() || Platform.IsEqual("----")))
-            {
-                UserViewDataContext.ItemsSource = PluginDatabase.UserHltbData.TitlesList
-                    .Where(x => x.Completion != null && ((DateTime)x.Completion).ToString("yyyy").IsEqual(Year)).ToObservable();
-            }
-            // Platform only
-            else if ((Year.IsNullOrEmpty() || Year.IsEqual("----")) && (StoreFront.IsNullOrEmpty() || StoreFront.IsEqual("----")))
-            {
-                UserViewDataContext.ItemsSource = PluginDatabase.UserHltbData.TitlesList
-                    .Where(x => x.Platform != null && x.Platform.IsEqual(Platform)).ToObservable();
-            }
-            // StoreFront missing
-            else if (StoreFront.IsNullOrEmpty() || StoreFront.IsEqual("----"))
-            {
-                UserViewDataContext.ItemsSource = PluginDatabase.UserHltbData.TitlesList
-                    .Where(x => x.Completion != null && ((DateTime)x.Completion).ToString("yyyy").IsEqual(Year) && x.Platform != null && x.Platform.IsEqual(Platform)).ToObservable();
-            }
-            // Year missing
-            else if (Year.IsNullOrEmpty() || Year.IsEqual("----"))
-            {
-                UserViewDataContext.ItemsSource = PluginDatabase.UserHltbData.TitlesList
-                    .Where(x => x.Storefront != null && x.Storefront.IsEqual(StoreFront) && x.Platform != null && x.Platform.IsEqual(Platform)).ToObservable();
-            }
-            // Platform missing
-            else if (Platform.IsNullOrEmpty() || Platform.IsEqual("----"))
-            {
-                UserViewDataContext.ItemsSource = PluginDatabase.UserHltbData.TitlesList
-                    .Where(x => x.Completion != null && ((DateTime)x.Completion).ToString("yyyy").IsEqual(Year) && x.Storefront != null && x.Storefront.IsEqual(StoreFront)).ToObservable();
-            }
-            else
-            {
-                UserViewDataContext.ItemsSource = PluginDatabase.UserHltbData.TitlesList
-                    .Where(x => x.Completion != null && ((DateTime)x.Completion).ToString("yyyy").IsEqual(Year) && x.Storefront != null && x.Storefront.IsEqual(StoreFront) && x.Platform != null && x.Platform.IsEqual(Platform))
-                    .ToObservable();
+                UserViewDataContext.ItemsSource = new ObservableCollection<TitleList>();
+                return;
             }
 
-            if (!Name.IsNullOrEmpty())
+            IEnumerable<TitleList> filtered = PluginDatabase.UserHltbData.TitlesList;
+
+            if (!year.IsNullOrEmpty() && !year.IsEqual("----"))
             {
-                UserViewDataContext.ItemsSource = UserViewDataContext.ItemsSource.Where(x => x.GameName.Contains(Name, StringComparison.InvariantCultureIgnoreCase)).ToObservable();
+                filtered = filtered.Where(x => x.Completion != null && ((DateTime)x.Completion).ToString("yyyy").IsEqual(year));
             }
 
-            if ((bool)PART_Replays.IsChecked)
+            if (!storeFront.IsNullOrEmpty() && !storeFront.IsEqual("----"))
             {
-                UserViewDataContext.ItemsSource = UserViewDataContext.ItemsSource.Where(x => x.IsReplay).ToObservable();
+                filtered = filtered.Where(x => x.Storefront != null && x.Storefront.IsEqual(storeFront));
             }
 
-            if ((bool)PART_IncludesDlc.IsChecked)
+            if (!platform.IsNullOrEmpty() && !platform.IsEqual("----"))
             {
-                UserViewDataContext.ItemsSource = UserViewDataContext.ItemsSource.Where(x => x.IsIncludesDlc).ToObservable();
+                filtered = filtered.Where(x => x.Platform != null && x.Platform.IsEqual(platform));
             }
 
-            if ((bool)PART_OnlyNotPlayed.IsChecked)
+            if (!name.IsNullOrEmpty())
             {
-                UserViewDataContext.ItemsSource = UserViewDataContext.ItemsSource.Where(x => x.CurrentTime == 0).ToObservable();
+                filtered = filtered.Where(x => x.GameName != null && x.GameName.Contains(name, StringComparison.InvariantCultureIgnoreCase));
             }
 
-            if ((bool)PART_OnlyInstalled.IsChecked)
+            if (PART_Replays.IsChecked == true)
             {
-                UserViewDataContext.ItemsSource = UserViewDataContext.ItemsSource
-                    .Where(IsTitleLinkedAndInstalled)
-                    .ToObservable();
+                filtered = filtered.Where(x => x.IsReplay);
+            }
+
+            if (PART_IncludesDlc.IsChecked == true)
+            {
+                filtered = filtered.Where(x => x.IsIncludesDlc);
+            }
+
+            if (PART_OnlyNotPlayed.IsChecked == true)
+            {
+                filtered = filtered.Where(x => x.CurrentTime == 0);
+            }
+
+            if (PART_OnlyInstalled.IsChecked == true)
+            {
+                filtered = filtered.Where(IsTitleLinkedAndInstalled);
             }
 
             string hltbListStatus = GetSelectedHltbListStatusFilter();
             if (!hltbListStatus.IsEqual(FilterSettings.HltbListStatusAll))
             {
-                UserViewDataContext.ItemsSource = UserViewDataContext.ItemsSource
-                    .Where(x => MatchesHltbListStatusFilter(x, hltbListStatus))
-                    .ToObservable();
+                filtered = filtered.Where(x => MatchesHltbListStatusFilter(x, hltbListStatus));
             }
 
-            ListViewGames.Sorting();
+            UserViewDataContext.ItemsSource = filtered.ToObservable();
+
+            if (applySort)
+            {
+                ListViewGames.Sorting();
+            }
         }
 
         /// <summary>
@@ -1213,13 +1465,20 @@ namespace HowLongToBeat.Views
         #endregion
 
 
+        private void StartChartDataYear(int axis)
+        {
+            DisposeChartYearCts();
+            _chartYearCts = new CancellationTokenSource();
+            _ = SetChartDataYearAsync(axis, _chartYearCts.Token);
+        }
+
         private void PART_ExpandChartYear_Click(object sender, RoutedEventArgs e)
         {
             Button bt = sender as Button;
             switch (bt.Tag.ToString())
             {
                 case "0":
-                    _ = SetChartDataYear(12);
+                    StartChartDataYear(12);
                     PART_ChartUserData.Visibility = Visibility.Collapsed;
                     Grid.SetColumnSpan(PART_ChartUserDataYear, 3);
                     Grid.SetColumnSpan(PART_ExpandChartYear, 3);
@@ -1228,7 +1487,7 @@ namespace HowLongToBeat.Views
                     break;
 
                 case "1":
-                    _ = SetChartDataYear(4);
+                    StartChartDataYear(4);
                     PART_ChartUserData.Visibility = Visibility.Visible;
                     Grid.SetColumnSpan(PART_ChartUserDataYear, 1);
                     Grid.SetColumnSpan(PART_ExpandChartYear, 1);
@@ -1323,38 +1582,118 @@ namespace HowLongToBeat.Views
             }
         }
 
-        private void DisposeCts()
+        private void DisposeLoadCts()
         {
             try { _loadCts?.Cancel(); } catch { }
             try { _loadCts?.Dispose(); } catch { }
             _loadCts = null;
             _loadTask = null;
         }
+
+        private void DisposePlayniteDataCts()
+        {
+            try { _playniteDataCts?.Cancel(); } catch { }
+            try { _playniteDataCts?.Dispose(); } catch { }
+            _playniteDataCts = null;
+            _playniteDataTask = null;
+        }
+
+        private void DisposeChartYearCts()
+        {
+            try { _chartYearCts?.Cancel(); } catch { }
+            try { _chartYearCts?.Dispose(); } catch { }
+            _chartYearCts = null;
+        }
+
+        private void DisposeCts()
+        {
+            DisposeLoadCts();
+            DisposePlayniteDataCts();
+            DisposeChartYearCts();
+        }
     }
 
 
     public class PlayniteData : ObservableObject
     {
-        private HowLongToBeatDatabase PluginDatabase { get; set; } = HowLongToBeat.PluginDatabase;
+        private static readonly PlayTimeToStringConverterWithZero TimeConverter = new PlayTimeToStringConverterWithZero();
 
-        private PlayTimeToStringConverterWithZero PlayTimeToStringConverterWithZero { get; set; } = new PlayTimeToStringConverterWithZero();
+        private readonly bool _isPrecomputed;
+        private readonly string _source;
+        private readonly long _timeToBeat;
+        private readonly long _remainingTime;
+        private readonly string _remainingTimeFormat;
+        private readonly bool _gameExist;
+
+        /// <summary>
+        /// Initializes an empty instance for compatibility with existing callers and designers.
+        /// </summary>
+        public PlayniteData()
+        {
+        }
+
+        /// <summary>
+        /// Initializes an instance with precomputed database fields to avoid repeated lookups during UI binding.
+        /// </summary>
+        public PlayniteData(Game gameContext, long timeToBeat, string source, bool viewProgressBar)
+        {
+            GameContext = gameContext;
+            ViewProgressBar = viewProgressBar;
+            _source = source ?? string.Empty;
+            _timeToBeat = timeToBeat;
+            ulong playtime = gameContext != null ? gameContext.Playtime : 0;
+            _remainingTime = timeToBeat - (long)playtime > 0 ? timeToBeat - (long)playtime : 0;
+            _remainingTimeFormat = _remainingTime > 0
+                ? (string)TimeConverter.Convert(_remainingTime, null, null, CultureInfo.CurrentCulture)
+                : string.Empty;
+            _gameExist = gameContext != null;
+            _isPrecomputed = true;
+        }
 
         public Game GameContext { get; set; }
         public bool ViewProgressBar { get; set; }
 
-        public string GameName => GameContext.Name;
-        public string Icon => GameContext.Icon;
-        public Guid GameId => GameContext.Id;
-        public string Source => PlayniteTools.GetSourceName(GameContext);
-        public string CompletionStatus => GameContext.CompletionStatus?.Name ?? string.Empty;
-        public ulong Playtime => GameContext.Playtime;
-        public long TimeToBeat => PluginDatabase.Get(GameId, true)?.GetData()?.GameHltbData?.TimeToBeat ?? 0;
-        public long RemainingTime => (PluginDatabase.Get(GameId, true)?.GetData()?.GameHltbData?.TimeToBeat ?? 0) - (long)Playtime > 0 ? PluginDatabase.Get(GameId, true).GetData().GameHltbData.TimeToBeat - (long)Playtime : 0;
-        public string RemainingTimeFormat => RemainingTime > 0 ? (string)PlayTimeToStringConverterWithZero.Convert(RemainingTime, null, null, CultureInfo.CurrentCulture) : string.Empty;
+        public string GameName => GameContext?.Name ?? string.Empty;
+        public string Icon => GameContext?.Icon;
+        public Guid GameId => GameContext != null ? GameContext.Id : Guid.Empty;
+        public string Source => _isPrecomputed ? _source : PlayniteTools.GetSourceName(GameContext);
+        public string CompletionStatus => GameContext?.CompletionStatus?.Name ?? string.Empty;
+        public ulong Playtime => GameContext != null ? GameContext.Playtime : 0;
+        public long TimeToBeat => _isPrecomputed ? _timeToBeat : (HowLongToBeat.PluginDatabase.Get(GameId, true)?.GetData()?.GameHltbData?.TimeToBeat ?? 0);
+        public long RemainingTime
+        {
+            get
+            {
+                if (_isPrecomputed)
+                {
+                    return _remainingTime;
+                }
+
+                long timeToBeat = TimeToBeat;
+                long diff = timeToBeat - (long)Playtime;
+                return diff > 0 ? diff : 0;
+            }
+        }
+
+        public string RemainingTimeFormat
+        {
+            get
+            {
+                if (_isPrecomputed)
+                {
+                    return _remainingTimeFormat;
+                }
+
+                long remaining = RemainingTime;
+                return remaining > 0
+                    ? (string)TimeConverter.Convert(remaining, null, null, CultureInfo.CurrentCulture)
+                    : string.Empty;
+            }
+        }
 
         public RelayCommand<Guid> GoToGame => CommandsNavigation.GoToGame;
 
-        public bool GameExist => API.Instance.Database.Games.Get(GameId) != null;
+        public bool GameExist => _isPrecomputed ? _gameExist : API.Instance.Database.Games.Get(GameId) != null;
     }
 
 
