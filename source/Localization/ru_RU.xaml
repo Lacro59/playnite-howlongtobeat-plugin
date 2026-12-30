@@ -260,7 +260,7 @@
     <sys:String x:Key="LOCHowLongToBeatSetGameStatusToHltbManual">Синхронизировать игровой статус с HowLongToBeat</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatSetCurrentCompletedTimeManualOn">Установить текущее время прохождения на</sys:String>
-    <sys:String x:Key="LOCHowLongToBeatSetCurrentMultiTimeManualOn">Установите текущее время игры в многопользовательском режиме на</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatSetCurrentMultiTimeManualOn">Set your current multi playtime on</sys:String>
 
     <sys:String x:Key="LOCHowLongToBeatSetCurrentTime">Хотите отправить свое текущее время игры?</sys:String>
 
