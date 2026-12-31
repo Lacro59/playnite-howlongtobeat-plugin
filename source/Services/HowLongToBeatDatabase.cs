@@ -105,18 +105,7 @@ namespace HowLongToBeat.Services
 
                                 try
                                 {
-                                    Application.Current?.Dispatcher?.BeginInvoke((Action)(() =>
-                                    {
-                                        try
-                                        {
-                                            UserHltbData = data;
-                                            _database?.OnCollectionChanged(null, null);
-                                        }
-                                        catch (Exception innerEx)
-                                        {
-                                            Common.LogError(innerEx, false, true, PluginName);
-                                        }
-                                    }));
+                                    AssignUserHltbDataThenNotifyUi(data);
                                 }
                                 catch (Exception ex)
                                 {
@@ -158,23 +147,8 @@ namespace HowLongToBeat.Services
                         {
                             try
                             {
-                                var dispatcher = Application.Current?.Dispatcher;
-                                if (dispatcher != null)
-                                {
-                                    // Use BeginInvoke to avoid blocking the background thread and keep behavior consistent.
-                                    dispatcher.BeginInvoke(new Action(() =>
-                                    {
-                                        try
-                                        {
-                                            UserHltbData = data;
-                                            _database?.OnCollectionChanged(null, null);
-                                        }
-                                        catch (Exception innerEx)
-                                        {
-                                            Common.LogError(innerEx, false, true, PluginName);
-                                        }
-                                    }));
-                                }
+                                // Assign on the UI thread, then notify off the dispatcher so Update I/O does not freeze startup.
+                                AssignUserHltbDataThenNotifyUi(data);
                             }
                             catch (Exception ex)
                             {
@@ -1722,6 +1696,9 @@ namespace HowLongToBeat.Services
         }
 
 
+        /// <summary>
+        /// Reloads HowLongToBeat user stats for the authenticated account and notifies linked library games.
+        /// </summary>
         public async Task RefreshUserDataAsync()
         {
             LogVerbose("RefreshUserData()");
@@ -1792,10 +1769,7 @@ namespace HowLongToBeat.Services
                                 SetGameStatusFromHltb();
                             }
 
-                            Application.Current.Dispatcher?.BeginInvoke(new Action(() =>
-                            {
-                                _database?.OnCollectionChanged(null, null);
-                            }));
+                            NotifyUiAfterUserStatsChanged();
                         }
                         else
                         {
@@ -1842,6 +1816,11 @@ namespace HowLongToBeat.Services
             }
         }
 
+        /// <summary>
+        /// Refreshes HowLongToBeat user stats for a single HLTB game id.
+        /// Persists <c>HltbUserStats.json</c> before notifying the UI.
+        /// </summary>
+        /// <param name="gameId">HowLongToBeat game id.</param>
         public void RefreshUserData(string gameId)
         {
             _ = Task.Run(() =>
@@ -1879,12 +1858,8 @@ namespace HowLongToBeat.Services
                             userDataJson = Serialization.ToJson(UserHltbData);
                         }
 
-                        Application.Current.Dispatcher?.Invoke(() =>
-                        {
-                            _database?.OnCollectionChanged(null, null);
-                        });
-
                         FileSystem.WriteStringToFileSafe(Path.Combine(Paths.PluginUserDataPath, "HltbUserStats.json"), userDataJson ?? string.Empty);
+                        NotifyUiAfterUserStatsChanged(gameId);
                     }
                 }
                 catch (Exception ex)
@@ -1892,6 +1867,96 @@ namespace HowLongToBeat.Services
                     Common.LogError(ex, false, true, PluginName);
                 }
             });
+        }
+
+        /// <summary>
+        /// Assigns user stats on the UI dispatcher, then raises <c>DatabaseItemUpdated</c> off the UI thread.
+        /// </summary>
+        /// <param name="data">Cached or freshly loaded user stats.</param>
+        private void AssignUserHltbDataThenNotifyUi(HltbUserStats data)
+        {
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null)
+            {
+                LogVerbose("HLTB user stats UI assign skipped: dispatcher unavailable");
+                return;
+            }
+
+            // Wait for assignment so the notify snapshot sees the new TitlesList.
+            dispatcher.Invoke((Action)(() =>
+            {
+                UserHltbData = data;
+            }));
+
+            NotifyUiAfterUserStatsChanged();
+        }
+
+        /// <summary>
+        /// Raises <c>DatabaseItemUpdated</c> for plugin entries linked to user stats
+        /// by calling <see cref="PluginDatabaseObject{TSettings, TItem, T}.Update"/>.
+        /// Avoids <c>OnCollectionChanged(null, null)</c>, which throws under <c>BufferedUpdate</c>.
+        /// </summary>
+        /// <param name="hltbId">
+        /// HowLongToBeat game id to notify, or <c>null</c> to notify every cached library game
+        /// whose HLTB id is present in <see cref="UserHltbData"/>.
+        /// </param>
+        private void NotifyUiAfterUserStatsChanged(string hltbId = null)
+        {
+            try
+            {
+                List<Guid> ids;
+                if (!hltbId.IsNullOrEmpty())
+                {
+                    ids = ResolveGameIdsFromUserTitle(hltbId);
+                }
+                else
+                {
+                    HashSet<string> titleIds = new HashSet<string>(StringComparer.Ordinal);
+                    lock (UserHltbDataSync)
+                    {
+                        List<TitleList> titles = UserHltbData?.TitlesList;
+                        if (titles != null)
+                        {
+                            for (int i = 0; i < titles.Count; i++)
+                            {
+                                TitleList title = titles[i];
+                                if (title != null && !title.Id.IsNullOrEmpty())
+                                {
+                                    titleIds.Add(title.Id);
+                                }
+                            }
+                        }
+                    }
+
+                    ids = GetAllCache()
+                        .Where(x => x?.Game != null
+                            && !x.Game.Hidden
+                            && x.GetData() != null
+                            && titleIds.Contains(x.GetData().Id))
+                        .Select(x => x.Id)
+                        .Distinct()
+                        .ToList();
+                }
+
+                int notified = 0;
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    GameHowLongToBeat item = GetOnlyCache(ids[i]);
+                    if (item == null)
+                    {
+                        continue;
+                    }
+
+                    Update(item);
+                    notified++;
+                }
+
+                LogVerbose($"HLTB user stats UI notify hltbId='{hltbId ?? string.Empty}' linked={ids.Count} updated={notified}");
+            }
+            catch (Exception ex)
+            {
+                Common.LogError(ex, false, true, PluginName);
+            }
         }
 
         public void SetCurrentPlaytime(IEnumerable<Guid> ids, bool noPlaying = false, bool isCompleted = false, bool isMain = false, bool isMainSide = false, bool is100 = false, bool isSolo = false, bool isCoOp = false, bool isVs = false)
