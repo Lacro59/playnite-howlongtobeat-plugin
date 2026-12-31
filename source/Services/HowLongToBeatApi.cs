@@ -563,6 +563,7 @@ namespace HowLongToBeat.Services
         private int SearchBackoffLimit = 0;
         private int _consecutiveSearch429Count = 0;
         private readonly object BackoffSync = new object();
+        private volatile bool _searchWebViewFallbackSeen;
 
         private const int DefaultSearchBackoffSeconds = 30;
         private const int MaxSearchBackoffSeconds = 120;
@@ -1865,6 +1866,8 @@ namespace HowLongToBeat.Services
 
                 try { Common.LogDebug($"HLTB auth cache miss endpoint='{apiEndpoint}'"); } catch { }
 
+                await WaitForSearchBackoffAsync(apiEndpoint, CancellationToken.None).ConfigureAwait(false);
+
                 List<HttpHeader> headers = new List<HttpHeader>
                 {
                     new HttpHeader { Key = "Referer", Value = UrlBase }
@@ -1878,16 +1881,22 @@ namespace HowLongToBeat.Services
                     {
                         try { request.Headers.Add("Referer", UrlBase); } catch { }
 
-                        await WaitForHttpRateLimitAsync("GET auth init", url, cts.Token).ConfigureAwait(false);
+                        await WaitForHttpRateLimitAsync("GET auth init", url, CancellationToken.None).ConfigureAwait(false);
                         using (var resp = await httpClient.SendAsync(request, cts.Token).ConfigureAwait(false))
                         {
-                            if (!resp.IsSuccessStatusCode)
+                            int authStatusCode = (int)resp.StatusCode;
+                            response = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            if (LooksLikeSearchRateLimit(response, authStatusCode))
                             {
-                                try { Logger.Warn($"HLTB search: auth init HTTP {(int)resp.StatusCode} for endpoint='{apiEndpoint}' url={url}"); } catch { }
+                                MarkAuthInitRateLimited(apiEndpoint, response, authStatusCode);
                                 return null;
                             }
 
-                            response = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            if (!resp.IsSuccessStatusCode)
+                            {
+                                try { Logger.Warn($"HLTB search: auth init HTTP {authStatusCode} for endpoint='{apiEndpoint}' url={url}"); } catch { }
+                                return null;
+                            }
                         }
                     }
                 }
@@ -1913,14 +1922,20 @@ namespace HowLongToBeat.Services
                     try { Logger.Warn($"HLTB search: auth init non-JSON/challenge for endpoint='{apiEndpoint}'; trying WebView fallback"); } catch { }
                     Common.LogDebug($"HLTB search: auth init HTTP preview='{SafeStr(response)}'");
 
-                    string webViewResponse = await FetchAuthInitViaWebViewAsync(url).ConfigureAwait(false);
-                    if (TryParseAndCacheAuthInitResponse(webViewResponse, apiEndpoint, out headerParts))
+                    (string webViewBody, int webViewStatus) = await FetchAuthInitViaWebViewAsync(url).ConfigureAwait(false);
+                    if (LooksLikeSearchRateLimit(webViewBody, webViewStatus))
+                    {
+                        MarkAuthInitRateLimited(apiEndpoint, webViewBody, webViewStatus);
+                        return null;
+                    }
+
+                    if (TryParseAndCacheAuthInitResponse(webViewBody, apiEndpoint, out headerParts))
                     {
                         try { Logger.Info($"HLTB search: auth init ok via WebView fallback endpoint='{apiEndpoint}'"); } catch { }
                         return headerParts;
                     }
 
-                    try { Logger.Warn($"HLTB search: auth init WebView fallback failed for endpoint='{apiEndpoint}'"); } catch { }
+                    try { Logger.Warn($"HLTB search: auth init WebView fallback failed for endpoint='{apiEndpoint}' status={webViewStatus}"); } catch { }
                     NotifyClientChallengeOnce();
                     return null;
                 }
@@ -1946,6 +1961,57 @@ namespace HowLongToBeat.Services
 
             return text.IndexOf("Client Challenge", StringComparison.OrdinalIgnoreCase) >= 0
                 || text.IndexOf("/_fs-ch-", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// Returns whether the payload or HTTP status indicates HowLongToBeat rate limiting.
+        /// </summary>
+        /// <param name="text">Response body or WebView wrapper text.</param>
+        /// <param name="statusCode">HTTP status code when known; <c>0</c> when unavailable.</param>
+        /// <returns>True for HTTP 429 or a <c>Too many requests</c> body.</returns>
+        private static bool LooksLikeSearchRateLimit(string text, int statusCode)
+        {
+            if (statusCode == 429)
+            {
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(text) || LooksLikeClientChallenge(text))
+            {
+                return false;
+            }
+
+            if (text.IndexOf("Too many requests", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return false;
+            }
+
+            // Search result JSON can theoretically mention the phrase; require an error marker or a non-result payload.
+            if (LooksLikeJson(text)
+                && text.IndexOf("\"error\"", StringComparison.OrdinalIgnoreCase) < 0
+                && text.IndexOf("\"data\"", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Records an auth-init rate-limit as HTTP 429 backoff without treating it as a Client Challenge.
+        /// </summary>
+        private void MarkAuthInitRateLimited(string apiEndpoint, string body, int statusCode)
+        {
+            RegisterSearch429Backoff("auth init", null);
+            try { Logger.Warn($"HLTB search: auth init rate-limited endpoint='{apiEndpoint}' status={statusCode} preview='{SafeStr(body)}'"); } catch { }
+        }
+
+        /// <summary>
+        /// Remembers that a search or auth-init WebView fallback ran, so later dual-name queries stay sequential.
+        /// </summary>
+        private void MarkSearchWebViewFallbackUsed()
+        {
+            _searchWebViewFallbackSeen = true;
         }
 
         /// <summary>
@@ -2322,8 +2388,11 @@ namespace HowLongToBeat.Services
         /// Loads auth-init JSON from an offscreen WebView by opening the HLTB homepage (challenge), then calling <c>fetch</c> same-origin.
         /// Direct navigation to <c>/api/.../init</c> returns Access Denied; in-page fetch matches browser search.
         /// </summary>
-        private async Task<string> FetchAuthInitViaWebViewAsync(string url)
+        /// <param name="url">Absolute auth-init URL.</param>
+        /// <returns>Tuple of response body and HTTP status code (<c>0</c> when unavailable).</returns>
+        private async Task<(string body, int statusCode)> FetchAuthInitViaWebViewAsync(string url)
         {
+            MarkSearchWebViewFallbackUsed();
             List<HttpCookie> cookies = CookiesTools.GetStoredCookies() ?? new List<HttpCookie>();
             string initPath = url;
             try
@@ -2343,7 +2412,7 @@ namespace HowLongToBeat.Services
                 "(async function(){" +
                 "try{" +
                 "var r=await fetch(" + Serialization.ToJson(initPath) + ",{credentials:'include',headers:{'Accept':'application/json'}});" +
-                "return await r.text();" +
+                "return 'HTTP:'+r.status+':'+(await r.text());" +
                 "}catch(e){return 'ERROR:'+e;}" +
                 "})()";
 
@@ -2395,11 +2464,12 @@ namespace HowLongToBeat.Services
                 }
 
                 JavaScriptEvaluationResult js = await webView.EvaluateScriptAsync(fetchScript).ConfigureAwait(false);
-                string body = js != null && js.Success && js.Result != null ? js.Result.ToString() : null;
-                Common.LogDebug($"HLTB search: auth init WebView fetch responseLen={body?.Length ?? 0} preview='{SafeStr(body)}'");
+                string raw = js != null && js.Success && js.Result != null ? js.Result.ToString() : null;
+                (string body, int statusCode) parsed = ParseWebViewHttpResponse(raw);
+                Common.LogDebug($"HLTB search: auth init WebView fetch status={parsed.statusCode} responseLen={parsed.body?.Length ?? 0} preview='{SafeStr(parsed.body)}'");
 
                 PersistHltbWebViewCookies(webView.GetCookies(), "auth init WebView fetch");
-                return body;
+                return parsed;
             }
         }
 
@@ -2431,8 +2501,12 @@ namespace HowLongToBeat.Services
         /// <summary>
         /// Performs auth-init + search POST in one offscreen WebView session (token bound to the same browser context).
         /// </summary>
-        private async Task<string> PostSearchViaWebViewAsync(string searchEndpoint, string serializedBody)
+        /// <param name="searchEndpoint">Relative search API path.</param>
+        /// <param name="serializedBody">JSON search payload.</param>
+        /// <returns>Tuple of response body and HTTP status code (<c>0</c> when unavailable).</returns>
+        private async Task<(string body, int statusCode)> PostSearchViaWebViewAsync(string searchEndpoint, string serializedBody)
         {
+            MarkSearchWebViewFallbackUsed();
             List<HttpCookie> cookies = CookiesTools.GetStoredCookies() ?? new List<HttpCookie>();
             string endpoint = searchEndpoint ?? SearchEndPoint;
             if (!endpoint.StartsWith("/", StringComparison.Ordinal))
@@ -2449,13 +2523,14 @@ namespace HowLongToBeat.Services
                 "try{" +
                 "var init=await fetch(" + Serialization.ToJson(initPath) + ",{credentials:'include',headers:{'Accept':'application/json'}});" +
                 "var initText=await init.text();" +
-                "var auth=null; try{auth=JSON.parse(initText);}catch(e){return 'ERROR:init-parse:'+initText;}" +
-                "if(!auth||!auth.token){return 'ERROR:init-token:'+initText;}" +
+                "if(init.status===429){return 'HTTP:429:'+initText;}" +
+                "var auth=null; try{auth=JSON.parse(initText);}catch(e){return 'HTTP:'+init.status+':'+initText;}" +
+                "if(!auth||!auth.token){return 'HTTP:'+init.status+':'+initText;}" +
                 "var headers={'Accept':'application/json','Content-Type':'application/json','x-auth-token':auth.token};" +
                 "var bodyObj=null; try{bodyObj=JSON.parse(" + Serialization.ToJson(bodyTemplate) + ");}catch(e){bodyObj={};}" +
                 "if(auth.hpKey&&auth.hpVal){headers['x-hp-key']=auth.hpKey;headers['x-hp-val']=auth.hpVal;bodyObj[auth.hpKey]=auth.hpVal;}" +
                 "var r=await fetch(" + Serialization.ToJson(endpoint) + ",{method:'POST',credentials:'include',headers:headers,body:JSON.stringify(bodyObj)});" +
-                "return await r.text();" +
+                "return 'HTTP:'+r.status+':'+(await r.text());" +
                 "}catch(e){return 'ERROR:'+e;}" +
                 "})()";
 
@@ -2482,10 +2557,11 @@ namespace HowLongToBeat.Services
                 await Task.Delay(500).ConfigureAwait(false);
 
                 JavaScriptEvaluationResult js = await webView.EvaluateScriptAsync(combinedScript).ConfigureAwait(false);
-                string body = js != null && js.Success && js.Result != null ? js.Result.ToString() : null;
-                Common.LogDebug($"HLTB search: WebView POST responseLen={body?.Length ?? 0} preview='{SafeStr(body)}'");
+                string raw = js != null && js.Success && js.Result != null ? js.Result.ToString() : null;
+                (string body, int statusCode) parsed = ParseWebViewHttpResponse(raw);
+                Common.LogDebug($"HLTB search: WebView POST status={parsed.statusCode} responseLen={parsed.body?.Length ?? 0} preview='{SafeStr(parsed.body)}'");
                 PersistHltbWebViewCookies(webView.GetCookies(), "search WebView POST");
-                return body;
+                return parsed;
             }
         }
 
@@ -2920,9 +2996,15 @@ namespace HowLongToBeat.Services
             {
                 if (!string.IsNullOrEmpty(normalized) && !normalized.Equals(name, StringComparison.Ordinal))
                 {
-                    if (IsSearchBackoffActive())
+                    if (ShouldSerializeDualSearchQueries())
                     {
-                        // Run sequentially during/right after backoff to avoid consuming double quota or spamming 429s.
+                        // Run sequentially during backoff or after a WebView fallback to avoid consuming double quota.
+                        try
+                        {
+                            Common.LogDebug($"HLTB search: serializing original/normalized queries name='{SafeStr(name)}' backoff={IsSearchBackoffActive()} webViewFallback={_searchWebViewFallbackSeen}");
+                        }
+                        catch { }
+
                         var r1 = await SearchWithOutcomeAsync(name, platform, cancellationToken).ConfigureAwait(false);
                         dataSearch = r1.Items ?? new List<HltbDataUser>();
                         if (r1.Status == ApiSearchOutcomeStatus.RateLimited)
@@ -3159,6 +3241,14 @@ namespace HowLongToBeat.Services
         }
 
         /// <summary>
+        /// Returns true when original and normalized searches must run sequentially.
+        /// </summary>
+        private bool ShouldSerializeDualSearchQueries()
+        {
+            return IsSearchBackoffActive() || _searchWebViewFallbackSeen;
+        }
+
+        /// <summary>
         /// Records an HTTP 429 response, lowers search concurrency,
         /// and extends the global pause on both search calls and <see cref="httpRateLimiter"/>.
         /// Concurrent 429 responses within the same active pause window do not inflate the consecutive counter.
@@ -3329,6 +3419,17 @@ namespace HowLongToBeat.Services
                 Tuple<Dictionary<string, string>, string> authResolution = await ResolveSearchAuthHeadersAsync(name).ConfigureAwait(false);
                 if (authResolution == null)
                 {
+                    if (IsSearchBackoffActive())
+                    {
+                        try { Logger.Warn($"ApiSearch: auth unavailable during HTTP 429 backoff for '{name}'; treating search as rate-limited"); } catch { }
+                        return new ApiSearchOutcome
+                        {
+                            Result = null,
+                            Status = ApiSearchOutcomeStatus.RateLimited,
+                            HttpStatusCode = 429
+                        };
+                    }
+
                     try { Logger.Warn($"ApiSearch: auth unavailable for '{name}'; search aborted"); } catch { }
                     return new ApiSearchOutcome
                     {
@@ -3466,8 +3567,14 @@ namespace HowLongToBeat.Services
                         string retryAfterHeader = postResult.retry;
                         bool isChallengeUnresolved = false;
 
-                        if (statusCode == 429)
+                        if (statusCode == 429 || LooksLikeSearchRateLimit(json, statusCode))
                         {
+                            if (statusCode != 429)
+                            {
+                                try { Logger.Warn($"ApiSearch: HTTP body rate-limited for '{name}' status={statusCode} preview='{SafeStr(json)}'"); } catch { }
+                                statusCode = 429;
+                            }
+
                             int backoffLimit = RegisterSearch429Backoff(name, retryAfterHeader);
                             lock (SearchConcurrencySync)
                             {
@@ -3484,23 +3591,43 @@ namespace HowLongToBeat.Services
                             Common.LogDebug($"ApiSearch: challenge preview='{SafeStr(json)}'");
                             ClearCachedAuthToken("ApiSearch Client Challenge");
 
-                            string webViewJson = await PostSearchViaWebViewAsync(searchUrl, serializedBody).ConfigureAwait(false);
-                            if (LooksLikeJson(webViewJson) && !LooksLikeClientChallenge(webViewJson))
+                            (string webViewBody, int webViewStatus) = await PostSearchViaWebViewAsync(searchUrl, serializedBody).ConfigureAwait(false);
+                            if (LooksLikeSearchRateLimit(webViewBody, webViewStatus))
                             {
-                                json = webViewJson;
-                                statusCode = 200;
-                                try { Logger.Info($"ApiSearch: WebView POST ok for '{name}'"); } catch { }
+                                json = webViewBody ?? string.Empty;
+                                statusCode = 429;
+                                retryAfterHeader = null;
+                                int backoffLimit = RegisterSearch429Backoff(name, retryAfterHeader);
+                                lock (SearchConcurrencySync)
+                                {
+                                    int diff = backoffLimit - CurrentSearchLimit;
+                                    if (diff < 0)
+                                    {
+                                        postLockPendingConsume = -diff;
+                                    }
+                                }
+
+                                try { Logger.Warn($"ApiSearch: WebView POST rate-limited for '{name}' status={webViewStatus} preview='{SafeStr(webViewBody)}'"); } catch { }
+                            }
+                            else if (webViewStatus >= 200 && webViewStatus < 300
+                                && LooksLikeJson(webViewBody)
+                                && !LooksLikeClientChallenge(webViewBody)
+                                && webViewBody.IndexOf("\"data\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                json = webViewBody;
+                                statusCode = webViewStatus;
+                                try { Logger.Info($"ApiSearch: WebView POST ok for '{name}' status={statusCode}"); } catch { }
                             }
                             else
                             {
                                 isChallengeUnresolved = true;
-                                try { Logger.Warn($"ApiSearch: still blocked by Client Challenge for '{name}' after WebView POST"); } catch { }
+                                try { Logger.Warn($"ApiSearch: still blocked by Client Challenge for '{name}' after WebView POST status={webViewStatus}"); } catch { }
                                 NotifyClientChallengeOnce();
                                 return new ApiSearchOutcome
                                 {
                                     Result = null,
                                     Status = ApiSearchOutcomeStatus.ClientChallenge,
-                                    HttpStatusCode = statusCode
+                                    HttpStatusCode = webViewStatus > 0 ? webViewStatus : statusCode
                                 };
                             }
                         }
