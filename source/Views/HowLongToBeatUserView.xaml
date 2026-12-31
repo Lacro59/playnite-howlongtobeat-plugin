@@ -532,7 +532,8 @@
                                                                                            RefIndex="14"/>
                                             </GridViewColumn>
                                             <GridViewColumn Width="130"
-                                                            DisplayMemberBinding="{Binding HltbUserData.MainStoryFormat}">
+                                                            DisplayMemberBinding="{Binding HltbUserData.MainStoryFormat}"
+                                                            controlsShared:ListViewColumnOptions.SortMemberPath="HltbUserData.MainStory">
                                                 <GridViewColumnHeader Tag="HltbUserData.MainStory">
                                                 <StackPanel Orientation="Horizontal">
                                                     <TextBlock Text="&#xed05;"
@@ -559,7 +560,8 @@
                                                                                            RefIndex="16"/>
                                             </GridViewColumn>
                                             <GridViewColumn Width="130"
-                                                            DisplayMemberBinding="{Binding HltbUserData.MainExtraFormat}">
+                                                            DisplayMemberBinding="{Binding HltbUserData.MainExtraFormat}"
+                                                            controlsShared:ListViewColumnOptions.SortMemberPath="HltbUserData.MainExtra">
                                                 <GridViewColumnHeader Tag="HltbUserData.MainExtra">
                                                 <StackPanel Orientation="Horizontal">
                                                     <TextBlock Text="&#xed05;"
@@ -586,7 +588,8 @@
                                                                                            RefIndex="18"/>
                                             </GridViewColumn>
                                             <GridViewColumn Width="130"
-                                                            DisplayMemberBinding="{Binding HltbUserData.CompletionistFormat}">
+                                                            DisplayMemberBinding="{Binding HltbUserData.CompletionistFormat}"
+                                                            controlsShared:ListViewColumnOptions.SortMemberPath="HltbUserData.Completionist">
                                                 <GridViewColumnHeader Tag="HltbUserData.Completionist">
                                                 <StackPanel Orientation="Horizontal">
                                                     <TextBlock Text="&#xed05;"
@@ -613,7 +616,8 @@
                                                                                            RefIndex="20"/>
                                             </GridViewColumn>
                                             <GridViewColumn Width="90"
-                                                            DisplayMemberBinding="{Binding HltbUserData.SoloFormat}">
+                                                            DisplayMemberBinding="{Binding HltbUserData.SoloFormat}"
+                                                            controlsShared:ListViewColumnOptions.SortMemberPath="HltbUserData.Solo">
                                                 <GridViewColumnHeader Tag="HltbUserData.Solo">
                                                 <StackPanel Orientation="Horizontal">
                                                     <TextBlock Text="&#xed05;"
@@ -640,7 +644,8 @@
                                                                                            RefIndex="22"/>
                                             </GridViewColumn>
                                             <GridViewColumn Width="90"
-                                                            DisplayMemberBinding="{Binding HltbUserData.CoOpFormat}">
+                                                            DisplayMemberBinding="{Binding HltbUserData.CoOpFormat}"
+                                                            controlsShared:ListViewColumnOptions.SortMemberPath="HltbUserData.CoOp">
                                                 <GridViewColumnHeader Tag="HltbUserData.CoOp">
                                                 <StackPanel Orientation="Horizontal">
                                                     <TextBlock Text="&#xed05;"
@@ -667,7 +672,8 @@
                                                                                            RefIndex="24"/>
                                             </GridViewColumn>
                                             <GridViewColumn Width="90"
-                                                            DisplayMemberBinding="{Binding HltbUserData.VsFormat}">
+                                                            DisplayMemberBinding="{Binding HltbUserData.VsFormat}"
+                                                            controlsShared:ListViewColumnOptions.SortMemberPath="HltbUserData.Vs">
                                                 <GridViewColumnHeader Tag="HltbUserData.Vs">
                                                 <StackPanel Orientation="Horizontal">
                                                     <TextBlock Text="&#xed05;"
@@ -1260,12 +1266,14 @@
                                         </GridViewColumn>
 
                                         <GridViewColumn Width="130"
-                                                        DisplayMemberBinding="{Binding RemainingTimeFormat}">
+                                                        DisplayMemberBinding="{Binding RemainingTimeFormat}"
+                                                        controlsShared:ListViewColumnOptions.SortMemberPath="RemainingTime">
                                             <GridViewColumnHeader Content="{DynamicResource LOCHltbRemainingTime}"
                                                                   Tag="RemainingTime"/>
                                         </GridViewColumn>
                                         <GridViewColumn Width="0"
-                                                        DisplayMemberBinding="{Binding RemainingTime}">
+                                                        DisplayMemberBinding="{Binding RemainingTime}"
+                                                        controlsShared:ListViewColumnOptions.ForceHidden="True">
                                             <controlsShared:GridViewColumnHeaderExtend Style="{StaticResource {x:Type GridViewColumnHeader}}"
                                                                                        IsHitTestVisible="False"/>
                                         </GridViewColumn>
