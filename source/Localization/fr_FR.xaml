@@ -276,6 +276,8 @@ Plateforme par défaut utilisée (PC)</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitNoResponse">Aucune réponse de HowLongToBeat. Vérifiez votre connexion et réessayez.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitSessionCookies">Les cookies de session HowLongToBeat sont absents. Ouvrez les paramètres du plugin et reconnectez-vous.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorClientChallenge">HowLongToBeat blocked the request with a browser verification (Client Challenge). Try again in a moment, or open the plugin settings and log in again.</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatRateLimitedSummary">HowLongToBeat rate limit (HTTP 429) prevented fetching {0} game(s): {1}. Please retry later (see logs for details).</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatClientChallengeBatchStopped">HowLongToBeat bulk download stopped after a Client Challenge; {0} remaining game(s) were skipped. Try again later or log in again in plugin settings.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatRefreshSessionCookies">Actualisation de la session HowLongToBeat…</sys:String>
 
 
