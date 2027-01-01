@@ -276,6 +276,8 @@ Default used (PC)</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitNoResponse">No response was received from HowLongToBeat. Check your connection and try again.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitSessionCookies">HowLongToBeat session cookies are missing. Open the plugin settings and log in again.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorClientChallenge">HowLongToBeat blocked the request with a browser verification (Client Challenge). Try again in a moment, or open the plugin settings and log in again.</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatRateLimitedSummary">HowLongToBeat rate limit (HTTP 429) prevented fetching {0} game(s): {1}. Please retry later (see logs for details).</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatClientChallengeBatchStopped">HowLongToBeat bulk download stopped after a Client Challenge; {0} remaining game(s) were skipped. Try again later or log in again in plugin settings.</sys:String>
     <sys:String x:Key="LOCHowLongToBeatRefreshSessionCookies">A HowLongToBeat munkamenet frissítése…</sys:String>
 
 
