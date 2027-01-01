@@ -276,6 +276,8 @@
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitNoResponse">HowLongToBeat から応答がありませんでした。接続を確認して、もう一度お試しください。</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorSubmitSessionCookies">HowLongToBeat のセッションクッキーがありません。プラグイン設定を開いて、再度ログインしてください。</sys:String>
     <sys:String x:Key="LOCHowLongToBeatErrorClientChallenge">HowLongToBeat がブラウザー認証（Client Challenge）によってリクエストをブロックしました。しばらくしてから再試行するか、プラグインの設定を開いて再ログインしてください。</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatRateLimitedSummary">HowLongToBeat のレート制限 (HTTP 429) により、{0} 本のゲームのデータを取得できませんでした：{1}。しばらくしてから再試行してください (詳細はログを確認してください)。</sys:String>
+    <sys:String x:Key="LOCHowLongToBeatClientChallengeBatchStopped">Client Challenge により HowLongToBeat の一括ダウンロードが停止し、残りの {0} 本のゲームがスキップされました。しばらくしてから再試行するか、プラグイン設定で再ログインしてください。</sys:String>
     <sys:String x:Key="LOCHowLongToBeatRefreshSessionCookies">HowLongToBeat セッションを更新中…</sys:String>
 
 
